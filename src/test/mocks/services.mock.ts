@@ -48,19 +48,12 @@ export function createMockEmailProvider(
 export function createMockFetchResponse(
   overrides: {
     status?: number;
-    ok?: boolean;
     data?: unknown;
     text?: string;
     headers?: Record<string, string>;
   } = {},
 ): Response {
   const status = overrides.status ?? 200;
-  const ok = overrides.ok ?? (status >= 200 && status < 300);
-  return {
-    ok,
-    status,
-    headers: new Headers(overrides.headers ?? {}),
-    json: () => Promise.resolve(overrides.data ?? {}),
-    text: () => Promise.resolve(overrides.text ?? ""),
-  } as unknown as Response;
+  const body = overrides.data !== undefined ? JSON.stringify(overrides.data) : (overrides.text ?? "{}");
+  return new Response(status === 204 ? null : body, { status, headers: overrides.headers });
 }

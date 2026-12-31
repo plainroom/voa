@@ -1,14 +1,14 @@
 import { getGmailClient } from "./tokenManager";
-import { initialSync, deltaSync, continueBackfill, catchUpSpam, catchUpSent, type SyncProgress } from "./sync";
-import { GmailRateLimitError } from "./quota";
+import { initialSync, deltaSync, continueBackfill, type SyncProgress } from "./sync";
 import { getAccount, clearAccountHistoryId } from "../db/accounts";
 import { getSetting } from "../db/settings";
 import { getThreadCountForAccount } from "../db/threads";
 import { imapInitialSync, imapDeltaSync } from "../imap/imapSync";
 import { syncGraphAccount } from "../graph/sync";
-import { GraphThrottledError } from "../graph/client";
 import { clearAllFolderSyncStates } from "../db/folderSyncState";
 import { ensureFreshToken } from "../oauth/oauthTokenManager";
+import { TryAgainError } from "../net/request";
+import { useAccountStore } from "@/stores/accountStore";
 
 /** While the window is on screen. A login code should show up in one of these, not a minute later. */
 export const SYNC_INTERVAL_VISIBLE_MS = 5_000;
@@ -25,11 +25,11 @@ function mapImapPhase(phase: string): "labels" | "threads" | "messages" | "done"
 }
 
 let syncTimer: ReturnType<typeof setInterval> | null = null;
-let syncPromise: Promise<void> | null = null;
-let pendingAccountIds: string[] | null = null;
-let watchedIds: string[] = [];
 let watching = false;
 let windowVisible = true;
+
+/** The sync each account has running, at most one. They share nothing: a slow account holds no other. */
+const running = new Map<string, { done: Promise<void>; stop: AbortController }>();
 
 export type SyncStatusCallback = (
   accountId: string,
@@ -47,8 +47,8 @@ export function onSyncStatus(cb: SyncStatusCallback): () => void {
   };
 }
 
-async function syncProvider(provider: string, accountId: string): Promise<boolean> {
-  if (provider === "imap") return syncImapAccount(accountId);
+async function syncProvider(provider: string, accountId: string, signal: AbortSignal): Promise<boolean> {
+  if (provider === "imap") return syncImapAccount(accountId, signal);
   if (provider === "graph") return syncGraphAccount(accountId);
   return syncGmailAccount(accountId);
 }
@@ -70,16 +70,6 @@ async function syncGmailAccount(accountId: string): Promise<boolean> {
   if (account.history_id) {
     try {
       const changed = await deltaSync(client, accountId, account.history_id);
-      // Accounts that synced before Spam was a list still need one SPAM pass.
-      await catchUpSpam(client, accountId).catch((err) =>
-        console.error(`Spam catch-up failed for ${accountId}:`, err),
-      );
-      await catchUpSpam(client, accountId, "TRASH").catch((err) =>
-        console.error(`Trash catch-up failed for ${accountId}:`, err),
-      );
-      await catchUpSent(client, accountId).catch((err) =>
-        console.error(`Sent catch-up failed for ${accountId}:`, err),
-      );
       // A first sync's backfill cut short (a restart) goes on, in the background.
       void continueBackfill(client, accountId);
       return changed;
@@ -103,7 +93,7 @@ async function syncGmailAccount(accountId: string): Promise<boolean> {
 /**
  * True when new messages were stored.
  */
-async function syncImapAccount(accountId: string): Promise<boolean> {
+async function syncImapAccount(accountId: string, signal: AbortSignal): Promise<boolean> {
   const account = await getAccount(accountId);
 
   if (!account) {
@@ -120,7 +110,7 @@ async function syncImapAccount(accountId: string): Promise<boolean> {
 
   if (account.history_id) {
     // Delta sync. IMAP tracks the last UID per folder.
-    const result = await imapDeltaSync(accountId, syncDays);
+    const result = await imapDeltaSync(accountId, syncDays, signal);
 
     // Recovery: if delta sync found nothing new but the DB has no threads,
     // the previous initial sync likely failed or stored data incorrectly.
@@ -137,7 +127,7 @@ async function syncImapAccount(accountId: string): Promise<boolean> {
             current: progress.current,
             total: progress.total,
           });
-        });
+        }, signal);
         return true;
       }
       return false;
@@ -150,7 +140,7 @@ async function syncImapAccount(accountId: string): Promise<boolean> {
       current: progress.current,
       total: progress.total,
     });
-  });
+  }, signal);
   return true;
 }
 
@@ -158,7 +148,7 @@ async function syncImapAccount(accountId: string): Promise<boolean> {
  * Run a sync for a single account (initial or delta).
  * Gmail, IMAP and Outlook each have their own sync. The cursor for all three is history_id.
  */
-async function syncAccountInternal(accountId: string): Promise<void> {
+async function runSync(accountId: string, signal: AbortSignal): Promise<void> {
   try {
     const account = await getAccount(accountId);
 
@@ -176,7 +166,8 @@ async function syncAccountInternal(accountId: string): Promise<void> {
       return;
     }
 
-    const changed = await syncProvider(account.provider, accountId);
+    const changed = await syncProvider(account.provider, accountId, signal);
+    if (signal.aborted) return;
     if (changed) console.log(`[syncManager] Mail changed for ${accountId}`);
 
     // A sync that ended without a history id never completed: say so, or the inbox waits on
@@ -194,10 +185,12 @@ async function syncAccountInternal(accountId: string): Promise<void> {
     // "done" reloads the list. An idle check must not, or the inbox redraws every few seconds.
     if (first || changed) statusCallback?.(accountId, "done");
   } catch (err) {
-    if (err instanceof GmailRateLimitError || err instanceof GraphThrottledError) {
-      // The provider's quota or load, not the account: nothing to reconnect. The next interval tries again; until
-      // then a synced account stays as it was and one still in its first sync keeps syncing.
-      console.warn(`[syncManager] The provider held account ${accountId}'s sync, tried again at the next one:`, err.message);
+    // Stopped: the account was removed, or a new sign-in started another sync.
+    if (signal.aborted) return;
+    if (err instanceof TryAgainError) {
+      // The provider's quota or load, or the network, not the account: nothing to reconnect. The next interval tries
+      // again; until then a synced account stays as it was and one still in its first sync keeps syncing.
+      console.warn(`[syncManager] Account ${accountId}'s sync was cut short, tried again at the next one:`, err.message, err.cause ?? "");
       const synced = Boolean((await getAccount(accountId).catch(() => null))?.history_id);
       statusCallback?.(accountId, synced ? "done" : "syncing");
       return;
@@ -208,55 +201,35 @@ async function syncAccountInternal(accountId: string): Promise<void> {
   }
 }
 
-async function runSync(accountIds: string[]): Promise<void> {
-  if (syncPromise) {
-    // Queue these accounts, merging with any already-pending IDs
-    const existing = new Set(pendingAccountIds ?? []);
-    for (const id of accountIds) existing.add(id);
-    pendingAccountIds = [...existing];
-    return syncPromise;
-  }
-
-  syncPromise = (async () => {
-    try {
-      for (const id of accountIds) {
-        await syncAccountInternal(id);
-      }
-    } finally {
-      syncPromise = null;
-    }
-
-    // Drain the queue: if something was queued while we were syncing, run it now
-    if (pendingAccountIds) {
-      const queued = pendingAccountIds;
-      pendingAccountIds = null;
-      await runSync(queued);
-    }
-  })();
-
-  return syncPromise;
+/** Syncs the account now, or joins the sync it already has running. */
+export function syncAccount(accountId: string): Promise<void> {
+  const current = running.get(accountId);
+  if (current) return current.done;
+  const stop = new AbortController();
+  const done = runSync(accountId, stop.signal).finally(() => {
+    if (running.get(accountId)?.stop === stop) running.delete(accountId);
+  });
+  running.set(accountId, { done, stop });
+  return done;
 }
 
-/**
- * Run sync for a single account, queuing if already running.
- */
-export async function syncAccount(accountId: string): Promise<void> {
-  return runSync([accountId]);
+/** Ends the account's sync: it reports nothing more, and the next one does not wait for it. */
+export function stopSync(accountId: string): void {
+  running.get(accountId)?.stop.abort();
+  running.delete(accountId);
 }
 
-/**
- * Start the background sync timer for all accounts.
- * When `skipImmediateSync` is true the first periodic sync is deferred to the
- * next interval tick: useful when the caller already triggered a sync for a
- * newly-added account and doesn't want existing accounts to block it.
- */
+/** Syncs every active account, each on its own. */
+export async function syncAll(): Promise<void> {
+  const active = useAccountStore.getState().accounts.filter((account) => account.isActive);
+  await Promise.all(active.map((account) => syncAccount(account.id)));
+}
+
 function reschedule(): void {
   if (syncTimer) clearInterval(syncTimer);
   syncTimer = null;
   if (!watching) return;
-  syncTimer = setInterval(() => {
-    void runSync(watchedIds);
-  }, windowVisible ? SYNC_INTERVAL_VISIBLE_MS : SYNC_INTERVAL_HIDDEN_MS);
+  syncTimer = setInterval(() => void syncAll(), windowVisible ? SYNC_INTERVAL_VISIBLE_MS : SYNC_INTERVAL_HIDDEN_MS);
 }
 
 /**
@@ -268,38 +241,18 @@ export function setSyncWindowVisible(visible: boolean): void {
   windowVisible = visible;
   if (!watching) return;
   reschedule();
-  if (cameBack) void runSync(watchedIds);
+  if (cameBack) void syncAll();
 }
 
-export function startBackgroundSync(accountIds: string[], skipImmediateSync = false): void {
-  stopBackgroundSync();
-  watchedIds = accountIds;
+/** Syncs every active account now and at each interval. An account added or removed counts from the next one. */
+export function startBackgroundSync(): void {
   watching = true;
-
-  if (!skipImmediateSync) {
-    void runSync(accountIds);
-  }
-
+  void syncAll();
   reschedule();
 }
 
-/**
- * Stop the background sync timer.
- */
+/** Stops the timer. A sync already running ends by itself. */
 export function stopBackgroundSync(): void {
   watching = false;
-  watchedIds = [];
-  if (syncTimer) {
-    clearInterval(syncTimer);
-    syncTimer = null;
-  }
+  reschedule();
 }
-
-/**
- * Trigger an immediate sync for all provided accounts.
- * Waits for completion even if a background sync is in progress.
- */
-export async function triggerSync(accountIds: string[]): Promise<void> {
-  await runSync(accountIds);
-}
-

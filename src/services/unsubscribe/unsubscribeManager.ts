@@ -1,6 +1,7 @@
 import { getDb } from "../db/connection";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { fetch } from "@tauri-apps/plugin-http";
+import { request } from "../net/request";
 import { getCurrentUnixTimestamp } from "@/utils/timestamp";
 import { normalizeEmail } from "@/utils/emailUtils";
 
@@ -60,7 +61,7 @@ export async function executeUnsubscribe(
   // Method 1: RFC 8058 one-click HTTP POST
   if (parsed.hasOneClick && parsed.httpUrl) {
     try {
-      const response = await fetch(parsed.httpUrl, {
+      const response = await request(fetch, parsed.httpUrl, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new TextEncoder().encode("List-Unsubscribe=One-Click"),

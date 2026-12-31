@@ -21,6 +21,9 @@ static WAITING: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
 const RELEASE_TRIES: u32 = 10;
 const RELEASE_WAIT: Duration = Duration::from_millis(50);
 
+/// How long a token request may take in all.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
 /// Listen on 127.0.0.1 and ::1 at one port. A busy IPv6 port means the port is split: taken.
 /// A machine without IPv6 keeps the IPv4 listener.
 async fn bind_port(p: u16) -> Option<(TcpListener, Option<TcpListener>)> {
@@ -231,6 +234,23 @@ pub struct TokenExchangeResult {
     pub id_token: Option<String>,
 }
 
+/// Asks a provider's token endpoint. It always ends: a connection that died while the Mac slept would otherwise hold
+/// the sign-in, and the account waiting on it, forever. "Network" in the error tells the app it can try again.
+async fn post_token(token_url: &str, params: &[(&str, String)]) -> Result<(bool, String), String> {
+    let network = |e: reqwest::Error| format!("Network request for the token failed: {:?}", e.without_url());
+    let response = reqwest::Client::builder()
+        .timeout(TOKEN_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(token_url)
+        .form(params)
+        .send()
+        .await
+        .map_err(network)?;
+    let accepted = response.status().is_success();
+    Ok((accepted, response.text().await.map_err(network)?))
+}
+
 /// Exchange an OAuth authorization code for tokens via Rust HTTP client (avoids CORS).
 #[tauri::command]
 pub async fn oauth_exchange_token(
@@ -260,26 +280,11 @@ pub async fn oauth_exchange_token(
         params.push(("scope", s));
     }
 
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| format!("Token exchange request failed: {}", e))?;
-
-    if !response.status().is_success() {
-        let error = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-        return Err(format!("Token exchange failed: {}", error));
+    let (accepted, body) = post_token(&token_url, &params).await?;
+    if !accepted {
+        return Err(format!("Token exchange failed: {}", body));
     }
-
-    response
-        .json::<TokenExchangeResult>()
-        .await
-        .map_err(|e| format!("Failed to parse token response: {}", e))
+    serde_json::from_str(&body).map_err(|e| format!("Failed to parse token response: {}", e))
 }
 
 /// Refresh an OAuth token via Rust HTTP client (avoids CORS).
@@ -305,36 +310,30 @@ pub async fn oauth_refresh_token(
         params.push(("scope", s));
     }
 
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| format!("Token refresh request failed: {}", e))?;
-
-    if !response.status().is_success() {
-        let error = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
+    let (accepted, body) = post_token(&token_url, &params).await?;
+    if !accepted {
         // A sign-in the provider no longer honours comes back as OAuth's own code: only a reconnect fixes it.
-        if serde_json::from_str::<serde_json::Value>(&error).is_ok_and(|v| v["error"] == "invalid_grant") {
-            log::warn!("Token refresh refused: {error}");
+        if serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v["error"] == "invalid_grant") {
+            log::warn!("Token refresh refused: {body}");
             return Err("invalid_grant".into());
         }
-        return Err(format!("Token refresh failed: {}", error));
+        return Err(format!("Token refresh failed: {}", body));
     }
 
-    response
-        .json::<TokenExchangeResult>()
-        .await
-        .map_err(|e| format!("Failed to parse token response: {}", e))
+    serde_json::from_str(&body).map_err(|e| format!("Failed to parse token response: {}", e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_token_endpoint_that_never_answers_ends_as_a_network_error() {
+        let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let err = post_token(&url, &[("grant_type", "refresh_token".to_string())]).await.err().expect("it never answered");
+        assert!(err.contains("Network") && err.contains("TimedOut"), "{err}");
+    }
 
     #[tokio::test]
     async fn a_taken_port_fails_at_once_without_fallback() {

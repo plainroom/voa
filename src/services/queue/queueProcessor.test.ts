@@ -40,6 +40,7 @@ vi.mock("../backgroundCheckers", () => ({
 }));
 
 import { useUIStore } from "@/stores/uiStore";
+import { useAccountStore } from "@/stores/accountStore";
 import {
   getPendingOperations,
   updateOperationStatus,
@@ -53,12 +54,31 @@ import { startQueueProcessor, stopQueueProcessor, triggerQueueFlush } from "./qu
 import { createMockUIStoreState } from "@/test/mocks";
 
 
+const connect = (...ids: string[]) =>
+  useAccountStore.getState().setAccounts(ids.map((id) => ({ id, email: `${id}@x.com`, displayName: id, avatarUrl: null, isActive: true })));
+
 describe("queueProcessor", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(useUIStore.getState).mockReturnValue(createMockUIStoreState({
     }) as never);
     vi.mocked(getPendingOperations).mockResolvedValue([]);
+    connect("acct-1");
+  });
+
+  it("an account whose operation never ends holds no other account's", async () => {
+    connect("acct-1", "acct-2");
+    const op = { operation_type: "archive", resource_id: "t1", params: "{}", status: "pending", retry_count: 0, max_retries: 10, next_retry_at: null, created_at: 1, error_message: null };
+    vi.mocked(getPendingOperations).mockImplementation(async (id) => [{ ...op, id: `op-${id}`, account_id: id! }]);
+    let release!: () => void;
+    vi.mocked(executeQueuedAction).mockImplementation((id) => (id === "acct-1" ? new Promise<void>((r) => (release = r)) : Promise.resolve()));
+
+    const flush = triggerQueueFlush();
+    await vi.waitFor(() => expect(deleteOperation).toHaveBeenCalledWith("op-acct-2"));
+    expect(deleteOperation).not.toHaveBeenCalledWith("op-acct-1");
+    release();
+    await flush;
+    vi.mocked(executeQueuedAction).mockResolvedValue();
   });
 
   it("puts back what a run that quit left executing, once, before anything else, even offline", async () => {
@@ -101,7 +121,7 @@ describe("queueProcessor", () => {
     const first = triggerQueueFlush();
     await vi.waitFor(() => expect(executeQueuedAction).toHaveBeenCalledTimes(1));
     const second = triggerQueueFlush();
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r));
     expect(getPendingOperations).toHaveBeenCalledTimes(1);
 
     release();

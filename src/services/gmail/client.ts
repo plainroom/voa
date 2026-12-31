@@ -1,6 +1,7 @@
 import { refreshAccessToken, type TokenResponse } from "./auth";
 import { setSignedOut, SignedOutError } from "../oauth/signedOut";
 import { getDb } from "../db/connection";
+import { request, UPLOAD_SILENCE_MS } from "../net/request";
 import { encryptValue } from "@/utils/crypto";
 import { getCurrentUnixTimestamp } from "@/utils/timestamp";
 import { costOf, GmailNotFoundError, GmailRateLimitError, isRateLimited, quotaFor, retryDelayMs, type QuotaBudget } from "./quota";
@@ -18,8 +19,14 @@ interface TokenInfo {
   expiresAt: number;
 }
 
+interface RequestOptions {
+  background?: boolean;
+  silenceMs?: number;
+}
+
 /**
- * Gmail API client with automatic token refresh.
+ * Gmail API client with automatic token refresh. It is the account's session: once closed (the account was removed or
+ * signed in again), what is on its way ends and nothing more goes out.
  */
 export class GmailClient {
   private accountId: string;
@@ -28,6 +35,7 @@ export class GmailClient {
   private tokenInfo: TokenInfo;
   private refreshPromise: Promise<void> | null = null;
   private readonly quota: QuotaBudget;
+  private readonly session = new AbortController();
 
   constructor(accountId: string, clientId: string, tokenInfo: TokenInfo, clientSecret?: string) {
     this.accountId = accountId;
@@ -35,6 +43,10 @@ export class GmailClient {
     this.clientSecret = clientSecret;
     this.tokenInfo = tokenInfo;
     this.quota = quotaFor(accountId);
+  }
+
+  close(): void {
+    this.session.abort();
   }
 
   private async getValidToken(): Promise<string> {
@@ -54,9 +66,11 @@ export class GmailClient {
 
   private async refreshToken(): Promise<void> {
     const tokens: TokenResponse = await refreshAccessToken(this.tokenInfo.refreshToken, this.clientId, this.clientSecret).catch((err: unknown) => {
-      if (err instanceof SignedOutError) setSignedOut(this.accountId, true);
+      if (err instanceof SignedOutError && !this.session.signal.aborted) setSignedOut(this.accountId, true);
       throw err;
     });
+    // Closed meanwhile: the tokens stored now are a new sign-in's.
+    if (this.session.signal.aborted) return;
     setSignedOut(this.accountId, false);
 
     const expiresAt = getCurrentUnixTimestamp() + tokens.expires_in;
@@ -87,10 +101,11 @@ export class GmailClient {
     url: string,
     options: RequestInit,
     cost: number,
+    silenceMs?: number,
   ): Promise<{ response: Response; body?: string }> {
     for (let attempt = 1; ; attempt++) {
       if (attempt > 1) this.quota.spend(cost);
-      const response = await fetch(url, options);
+      const response = await request(fetch, url, options, { silenceMs, signal: this.session.signal });
       if (response.status !== 429 && response.status !== 403) return { response };
       const body = await response.text();
       if (!isRateLimited(response.status, body)) return { response, body };
@@ -108,7 +123,7 @@ export class GmailClient {
   async request<T>(
     path: string,
     options: RequestInit = {},
-    { background = false }: { background?: boolean } = {},
+    { background = false, silenceMs }: RequestOptions = {},
   ): Promise<T> {
     const cost = costOf(options.method ?? "GET", path);
     if (background) await this.quota.reserve(cost);
@@ -126,7 +141,7 @@ export class GmailClient {
         "Content-Type": "application/json",
         ...options.headers,
       },
-    }, cost);
+    }, cost, silenceMs);
 
     if (response.status === 401) {
       // Token might have been revoked: force refresh through the mutex
@@ -145,7 +160,7 @@ export class GmailClient {
           "Content-Type": "application/json",
           ...options.headers,
         },
-      }, cost));
+      }, cost, silenceMs));
     }
 
     if (!response.ok) {
@@ -256,15 +271,7 @@ export class GmailClient {
    * Delete a user label.
    */
   async deleteLabel(labelId: string): Promise<void> {
-    const token = await this.getValidToken();
-    const url = `${GMAIL_API_BASE}/users/me/labels/${labelId}`;
-    const response = await fetch(url, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!response.ok) {
-      throw new Error(`Gmail API error: ${response.status} ${await response.text()}`);
-    }
+    await this.request(`/labels/${labelId}`, { method: "DELETE" });
   }
 
   /**
@@ -272,15 +279,7 @@ export class GmailClient {
    * Used when deleting from Trash.
    */
   async deleteThread(threadId: string): Promise<void> {
-    const token = await this.getValidToken();
-    const url = `${GMAIL_API_BASE}/users/me/threads/${threadId}`;
-    const response = await fetch(url, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!response.ok) {
-      throw new Error(`Gmail API error: ${response.status} ${await response.text()}`);
-    }
+    await this.request(`/threads/${threadId}`, { method: "DELETE" });
   }
 
   /**
@@ -290,10 +289,7 @@ export class GmailClient {
   async sendMessage(raw: string, threadId?: string): Promise<GmailMessage> {
     const body: Record<string, string> = { raw };
     if (threadId) body.threadId = threadId;
-    return this.request("/messages/send", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    return this.request("/messages/send", { method: "POST", body: JSON.stringify(body) }, { silenceMs: UPLOAD_SILENCE_MS });
   }
 
   /**

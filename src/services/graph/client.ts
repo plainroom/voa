@@ -3,6 +3,8 @@ import { fetch as nativeFetch } from "@tauri-apps/plugin-http";
 import { updateAccountAllTokens } from "../db/accounts";
 import { getCurrentUnixTimestamp } from "@/utils/timestamp";
 import { retryDelayMs } from "../gmail/quota";
+import { NetworkError, request, UPLOAD_SILENCE_MS, TryAgainError } from "../net/request";
+import { classifyError } from "@/utils/networkErrors";
 import { REVOKED, setSignedOut, SignedOutError } from "../oauth/signedOut";
 import { GRAPH_MESSAGE_SELECT, GRAPH_ROOT, MICROSOFT_SCOPES, MICROSOFT_TOKEN_URL } from "./config";
 import type { GraphMessage } from "./message";
@@ -22,13 +24,8 @@ export class GraphError extends Error {
   }
 }
 
-/** Microsoft kept throttling or was busy: nothing is wrong with the account, the next sync tries again. */
-export class GraphThrottledError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "GraphThrottledError";
-  }
-}
+/** Microsoft kept throttling or was busy. */
+export class GraphThrottledError extends TryAgainError {}
 
 const EXPIRED_CURSOR_CODES = new Set(["syncstatenotfound", "resyncrequired", "syncstateinvalid"]);
 
@@ -74,7 +71,7 @@ function profileFromGraph(me: { displayName?: string; mail?: string; userPrincip
 
 /** Profile from a token that is not in the client cache yet (the sign-in that just finished). */
 export async function fetchGraphProfile(accessToken: string): Promise<GraphProfile> {
-  const response = await nativeFetch(`${GRAPH_ROOT}/me?$select=displayName,mail,userPrincipalName`, {
+  const response = await request(nativeFetch, `${GRAPH_ROOT}/me?$select=displayName,mail,userPrincipalName`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!response.ok) throw new Error(`Could not read the Microsoft account: ${await response.text()}`);
@@ -140,7 +137,9 @@ export interface GraphFile {
   contentBytes?: string;
 }
 
+/** The account's Outlook session: once closed (removed, signed in again), what is on its way ends and nothing more goes out. */
 export class GraphClient {
+  private readonly session = new AbortController();
   private readonly folderIds = new Map<string, string>();
   /** The refresh under way, shared: two requests that find the token expiring spend one refresh token, not two. */
   private refreshing: Promise<void> | null = null;
@@ -152,6 +151,10 @@ export class GraphClient {
     private refreshToken: string,
     private expiresAt: number,
   ) {}
+
+  close(): void {
+    this.session.abort();
+  }
 
   async delta(url?: string): Promise<GraphDeltaPage> {
     const response = await this.send("GET", url ?? `${GRAPH_ROOT}/me/mailFolders/inbox/messages/delta?$top=50`);
@@ -346,7 +349,7 @@ export class GraphClient {
   }
 
   async sendMail(rawBase64Url: string): Promise<void> {
-    await this.send("POST", `${GRAPH_ROOT}/me/sendMail`, mimeBase64(rawBase64Url), "text/plain");
+    await this.send("POST", `${GRAPH_ROOT}/me/sendMail`, mimeBase64(rawBase64Url), { contentType: "text/plain", silenceMs: UPLOAD_SILENCE_MS });
   }
 
   async profile(): Promise<GraphProfile> {
@@ -360,17 +363,27 @@ export class GraphClient {
    * POST that got a 503 may have been (a send), and only `$batch`, whose parts only read, is repeated then.
    * Gives up with a `GraphThrottledError` after `MAX_GRAPH_ATTEMPTS`; any other failure is a `GraphError` at once.
    */
-  private async send(method: string, url: string, body?: unknown, contentType = "application/json"): Promise<Response> {
+  private async send(
+    method: string,
+    url: string,
+    body?: unknown,
+    { contentType = "application/json", silenceMs }: { contentType?: string; silenceMs?: number } = {},
+  ): Promise<Response> {
     const repeatable = method !== "POST" || url === `${GRAPH_ROOT}/$batch`;
     for (let attempt = 1; ; attempt++) {
-      const response = await nativeFetch(url, {
-        method,
-        headers: {
-          Authorization: await this.authorization(),
-          ...(body === undefined ? {} : { "Content-Type": contentType }),
+      const response = await request(
+        nativeFetch,
+        url,
+        {
+          method,
+          headers: {
+            Authorization: await this.authorization(),
+            ...(body === undefined ? {} : { "Content-Type": contentType }),
+          },
+          body: body === undefined ? undefined : contentType === "application/json" ? JSON.stringify(body) : String(body),
         },
-        body: body === undefined ? undefined : contentType === "application/json" ? JSON.stringify(body) : String(body),
-      });
+        { silenceMs, signal: this.session.signal },
+      );
       if (response.status === 404 && method === "DELETE") return response;
       if (response.ok) return response;
       const text = await response.text();
@@ -401,6 +414,8 @@ export class GraphClient {
         clientSecret: null,
         scope: MICROSOFT_SCOPES,
       });
+      // Closed meanwhile: the tokens stored now are a new sign-in's.
+      if (this.session.signal.aborted) return;
       this.accessToken = tokens.access_token;
       if (tokens.refresh_token) this.refreshToken = tokens.refresh_token;
       this.expiresAt = getCurrentUnixTimestamp() + tokens.expires_in;
@@ -408,10 +423,11 @@ export class GraphClient {
       setSignedOut(this.accountId, false);
     } catch (err) {
       if (err === REVOKED) {
-        setSignedOut(this.accountId, true);
+        if (!this.session.signal.aborted) setSignedOut(this.accountId, true);
         throw new SignedOutError("Microsoft");
       }
-      throw new Error(`Microsoft sign-in refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+      const { type, message } = classifyError(err);
+      throw new (type === "network" ? NetworkError : Error)(`Microsoft sign-in refresh failed: ${message}`);
     }
   }
 }

@@ -12,8 +12,7 @@ import { useAccountStore } from "./stores/accountStore";
 import { runMigrations } from "./services/db/migrations";
 import { getAllAccounts, fillMissingAccountColors } from "./services/db/accounts";
 import { getSetting } from "./services/db/settings";
-import { startBackgroundSync, stopBackgroundSync, syncAccount, setSyncWindowVisible, triggerSync, onSyncStatus } from "./services/gmail/syncManager";
-import { initializeClients } from "./services/gmail/tokenManager";
+import { startBackgroundSync, stopBackgroundSync, setSyncWindowVisible, syncAll, onSyncStatus } from "./services/gmail/syncManager";
 import { recoverOrphanSnoozes, startSnoozeChecker, stopSnoozeChecker } from "./services/snooze/snoozeManager";
 import { startQueueProcessor, stopQueueProcessor, triggerQueueFlush } from "./services/queue/queueProcessor";
 import { initNotifications, notifyNewInbox } from "./services/notifications/notificationManager";
@@ -60,11 +59,7 @@ export default function App() {
     const handleOnline = () => {
       setOnline(true);
       triggerQueueFlush();
-      const activeIds = useAccountStore
-        .getState()
-        .accounts.filter((a) => a.isActive)
-        .map((a) => a.id);
-      if (activeIds.length > 0) triggerSync(activeIds);
+      void syncAll();
     };
     const handleOffline = () => setOnline(false);
     window.addEventListener("online", handleOnline);
@@ -96,13 +91,10 @@ export default function App() {
         const savedAccountId = await getSetting("active_account_id");
         useAccountStore.getState().setAccounts(mapped, savedAccountId);
 
-        await initializeClients();
         // What is already in the inbox is read once at startup; new mail after each sync (voa-sync-done).
         aiAhead();
 
-        const activeIds = mapped.filter((a) => a.isActive).map((a) => a.id);
-
-        if (activeIds.length > 0) startBackgroundSync(activeIds);
+        startBackgroundSync();
         startSnoozeChecker();
         startQueueProcessor();
 
@@ -136,11 +128,11 @@ export default function App() {
   }, []);
 
   // A finished sync that found mail refreshes the lists and the Dock badge, and notifies what is new. An idle check stays quiet.
-  // So does a part of a first sync that landed (phase "done") while the account is still syncing.
+  // So does a part of a first sync that landed (phase "done", or every 10 conversations) while the account is still syncing.
   useEffect(() => {
     if (!inTauri) return;
     return onSyncStatus((_accountId, status, progress) => {
-      if (status === "done" || status === "error" || progress?.phase === "done") {
+      if (status === "done" || status === "error" || progress?.phase === "done" || (progress?.phase === "messages" && progress.current % 10 === 0)) {
         window.dispatchEvent(new Event("voa-sync-done"));
         void updateBadgeCount();
         void notifyNewInbox().catch((err) => console.error("voa could not check for new mail to notify:", err));
@@ -170,19 +162,8 @@ export default function App() {
 
   const handleAddAccountSuccess = useCallback(async () => {
     setShowAddAccount(false);
-    const mapped = await loadAccounts();
-    useAccountStore.getState().setAccounts(mapped);
-    await initializeClients();
-
-    const newest = mapped[mapped.length - 1];
-    if (newest) {
-      // Sync the new account before restarting the timer so it does not queue behind the others.
-      syncAccount(newest.id);
-    }
-    startBackgroundSync(
-      mapped.filter((a) => a.isActive).map((a) => a.id),
-      true,
-    );
+    useAccountStore.getState().setAccounts(await loadAccounts());
+    void syncAll();
     window.dispatchEvent(new Event("voa-sync-done"));
   }, []);
 

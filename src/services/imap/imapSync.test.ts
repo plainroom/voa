@@ -64,6 +64,7 @@ vi.mock("../db/pendingOperations", () => ({
   getPendingOpsForResource: vi.fn(() => []),
 }));
 
+import { upsertFolderSyncState } from "../db/folderSyncState";
 import { imapMessageToParsedMessage, imapInitialSync, formatImapDate, computeSinceDate, isConnectionError } from "./imapSync";
 import {
   createMockImapMessage,
@@ -509,6 +510,32 @@ describe("imapInitialSync", () => {
 
     // Sync should complete without throwing
     expect(result.messages).toEqual([]);
+  });
+
+  it("a chunk the network keeps out leaves its folder unread, for the next sync, instead of losing it", async () => {
+    setupFolderWithMessages("INBOX", [createMockImapMessage({ uid: 1, date: Math.floor(Date.now() / 1000) })]);
+    mockImapFetchMessages.mockReset().mockRejectedValue(new Error("UID FETCH INBOX timed out after 120s"));
+
+    const failed = imapInitialSync("acc-1").catch((err: Error) => err.message);
+    await vi.runAllTimersAsync();
+
+    expect(await failed).toContain("timed out");
+    expect(vi.mocked(upsertFolderSyncState)).not.toHaveBeenCalled();
+  });
+
+  it("a stopped sync opens no other folder", async () => {
+    const stop = new AbortController();
+    mockImapListFolders.mockResolvedValue(["f1", "f2"].map((path) => createMockImapFolder({ path, raw_path: path, exists: 1 })));
+    mockImapSearchFolder.mockImplementation(async () => {
+      stop.abort();
+      throw new Error("gone");
+    });
+
+    const failed = imapInitialSync("acc-1", 30, undefined, stop.signal).catch((err: Error) => err.name);
+    await vi.runAllTimersAsync();
+
+    expect(await failed).toBe("AbortError");
+    expect(mockImapSearchFolder).toHaveBeenCalledTimes(1);
   });
 
   it("circuit breaker skips remaining folders after 5 consecutive connection failures", async () => {

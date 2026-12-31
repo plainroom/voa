@@ -1,16 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { catchUpSent, catchUpSpam, continueBackfill, deltaSync, fetchGmailBodies, initialSync, sentCatchupKey, spamCatchupKey, storeQueryThreads } from "./sync";
+import { continueBackfill, deltaSync, fetchGmailBodies, initialSync, storeQueryThreads } from "./sync";
 import { GmailClient } from "./client";
 import { GmailRateLimitError } from "./quota";
+import { NetworkError, TryAgainError } from "../net/request";
 
 // Mock all DB modules
 const stored = new Set<string>();
+const underLabel = new Map<string, string[]>();
 vi.mock("../db/threads", () => ({
   upsertThread: vi.fn(async (t: { id: string }) => {
     stored.add(t.id);
   }),
   setThreadLabels: vi.fn(),
   addLocalLabel: vi.fn(),
+  threadIdsWithLabel: vi.fn(async (_a: string, label: string) => underLabel.get(label) ?? []),
   getThreadById: vi.fn(async (_a: string, id: string) => (stored.has(id) ? { id } : undefined)),
 }));
 vi.mock("../db/messages", () => ({
@@ -165,19 +168,21 @@ describe("initialSync", () => {
     await initialSync(client, "account-1", 365);
 
     expect(vi.mocked(client.getProfile).mock.invocationCallOrder[0]!).toBeLessThan(listThreads.mock.invocationCallOrder[0]!);
-    // The backfill's listing of the year comes only after.
+    expect(getThread.mock.calls.map((c) => c[0]).sort()).toEqual(["both", "inbox", "snoozed", "starred"]);
+    // Paced by the quota from the first one: what Gmail refuses counts too.
+    expect(getThread).toHaveBeenCalledWith("inbox", "full", { background: true });
+    expect(updateAccountSyncState).toHaveBeenCalledWith("account-1", "150");
+    await continueBackfill(client, "account-1");
+    // The lists the inbox does not show, and the rest of the days, come only in the backfill.
     expect(listThreads.mock.calls.map((c) => c[0].labelIds?.[0] ?? c[0].q?.split(":")[0])).toEqual([
       "INBOX",
       "STARRED",
-      "SENT",
-      "SPAM",
-      "TRASH",
       "Label_9",
+      "SENT",
+      "TRASH",
+      "SPAM",
       "after",
     ]);
-    expect(getThread.mock.calls.map((c) => c[0]).sort()).toEqual(["both", "inbox", "snoozed", "starred"]);
-    expect(updateAccountSyncState).toHaveBeenCalledWith("account-1", "150");
-    await continueBackfill(client, "account-1");
   });
 
   it("stores the history id before the backfill, which then reads the rest of the days without holding it", async () => {
@@ -248,52 +253,36 @@ describe("initialSync", () => {
     expect(settings.size).toBe(0);
   });
 
-  it("marks spam catch-up done after a finished initial sync", async () => {
-    const { client } = initialClient({});
+  it("a thread the network cut short is read again, and with the network gone the sync ends unfinished", async () => {
+    const { updateAccountSyncState } = await import("../db/accounts");
+    const ids = Array.from({ length: 60 }, (_, i) => `t${i}`);
+    // Empty threads: only what is fetched counts here (see above).
+    const getThread = vi.fn(async (id: string) => ({ id, historyId: "200", messages: [] }));
+    const { client } = initialClient({ INBOX: ids }, { getThread });
+    getThread.mockRejectedValueOnce(new NetworkError("Timed out"));
     await initialSync(client, "account-1", 30);
-    expect(settings.get(spamCatchupKey("account-1"))).toBe("1");
-    expect(settings.get(sentCatchupKey("account-1"))).toBe("1");
+    expect(getThread.mock.calls.filter((c) => c[0] === "t0")).toHaveLength(2);
+    expect(updateAccountSyncState).toHaveBeenCalled();
+    await continueBackfill(client, "account-1");
+
+    vi.mocked(updateAccountSyncState).mockClear();
+    getThread.mockReset().mockRejectedValue(new NetworkError("Timed out"));
+    await expect(initialSync(client, "account-1", 30)).rejects.toBeInstanceOf(NetworkError);
+    expect(getThread.mock.calls.length).toBeLessThan(ids.length);
+    expect(updateAccountSyncState).not.toHaveBeenCalled();
   });
-});
 
-describe("catchUpSpam", () => {
-  beforeEach(() => {
-    stored.clear();
-    settings.clear();
-  });
+  it("the backfill reads Sent, Trash and Spam once, and again a thread it holds under another list", async () => {
+    stored.add("trashed elsewhere").add("sent");
+    underLabel.set("SENT", ["sent"]);
+    const { client, listThreads, getThread } = initialClient({ SENT: ["sent"], TRASH: ["trashed elsewhere"], SPAM: ["junk"] });
 
-  it("lists SPAM once and stores missing threads", async () => {
-    const { client, listThreads, getThread } = initialClient({ SPAM: ["junk"] });
-
-    await catchUpSpam(client, "account-1");
-
-    expect(listThreads.mock.calls.map((c) => c[0].labelIds?.[0])).toEqual(["SPAM"]);
-    expect(getThread).toHaveBeenCalledWith("junk", "full", { background: false });
-    expect(settings.get(spamCatchupKey("account-1"))).toBe("1");
+    await continueBackfill(client, "account-1");
+    underLabel.clear();
+    expect(getThread.mock.calls.map((c) => c[0])).toEqual(["trashed elsewhere", "junk"]);
 
     listThreads.mockClear();
-    await catchUpSpam(client, "account-1");
-    expect(listThreads).not.toHaveBeenCalled();
-  });
-});
-
-describe("catchUpSent", () => {
-  beforeEach(() => {
-    stored.clear();
-    settings.clear();
-  });
-
-  it("lists SENT once and stores missing threads", async () => {
-    const { client, listThreads, getThread } = initialClient({ SENT: ["out"] });
-
-    await catchUpSent(client, "account-1");
-
-    expect(listThreads.mock.calls.map((c) => c[0].labelIds?.[0])).toEqual(["SENT"]);
-    expect(getThread).toHaveBeenCalledWith("out", "full", { background: false });
-    expect(settings.get(sentCatchupKey("account-1"))).toBe("1");
-
-    listThreads.mockClear();
-    await catchUpSent(client, "account-1");
+    await continueBackfill(client, "account-1");
     expect(listThreads).not.toHaveBeenCalled();
   });
 });
@@ -422,7 +411,7 @@ describe("Gmail's quota", () => {
     const client = createMockClient([{ id: "150", messagesAdded: [{ message: { id: "m1", threadId: "t1", labelIds: ["INBOX"] } }] }]);
     vi.mocked(client.getThread).mockRejectedValue(new GmailRateLimitError("quota"));
 
-    await expect(deltaSync(client, "account-1", "100")).rejects.toBeInstanceOf(GmailRateLimitError);
+    await expect(deltaSync(client, "account-1", "100")).rejects.toBeInstanceOf(TryAgainError);
     expect(updateAccountSyncState).not.toHaveBeenCalled();
   });
 

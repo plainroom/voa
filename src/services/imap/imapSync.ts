@@ -393,6 +393,7 @@ export async function imapInitialSync(
   accountId: string,
   daysBack = 365,
   onProgress?: ImapSyncProgressCallback,
+  signal?: AbortSignal,
 ): Promise<SyncResult> {
   const account = await getAccount(accountId);
   if (!account) {
@@ -450,6 +451,7 @@ export async function imapInitialSync(
   const folderErrors: string[] = [];
 
   for (let folderIdx = 0; folderIdx < syncableFolders.length; folderIdx++) {
+    signal?.throwIfAborted();
     const folder = syncableFolders[folderIdx]!;
     if (folder.exists === 0) continue;
 
@@ -500,6 +502,7 @@ export async function imapInitialSync(
 
       // Phase 2b: Fetch messages in small IPC-friendly chunks
       for (let chunkStart = 0; chunkStart < uidsToFetch.length; chunkStart += CHUNK_SIZE) {
+        signal?.throwIfAborted();
         const chunkUids = uidsToFetch.slice(chunkStart, chunkStart + CHUNK_SIZE);
         let chunkResult;
         try {
@@ -509,12 +512,8 @@ export async function imapInitialSync(
           if (isConnectionError(chunkErr)) {
             console.warn(`[imapSync] Chunk fetch failed in ${folder.path}, retrying in 2s:`, chunkErr);
             await delay(2_000);
-            try {
-              chunkResult = await imapFetchMessages(config, folder.raw_path, chunkUids);
-            } catch (retryErr) {
-              console.error(`[imapSync] Chunk retry failed in ${folder.path}:`, retryErr);
-              continue;
-            }
+            // Failing again leaves the folder unread, for the next sync, instead of losing these messages.
+            chunkResult = await imapFetchMessages(config, folder.raw_path, chunkUids);
           } else {
             console.error(`[imapSync] Failed to fetch chunk ${chunkStart}-${chunkStart + chunkUids.length} in ${folder.path}:`, chunkErr);
             continue;
@@ -826,7 +825,7 @@ export async function imapInitialSync(
  * Perform delta sync for an IMAP account.
  * Fetches only new messages since the last sync using stored UID state.
  */
-export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<SyncResult> {
+export async function imapDeltaSync(accountId: string, daysBack = 365, signal?: AbortSignal): Promise<SyncResult> {
   const account = await getAccount(accountId);
   if (!account) {
     throw new Error(`Account ${accountId} not found`);
@@ -856,6 +855,7 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
   let consecutiveFailures = 0;
   const deltaFolderErrors: string[] = [];
   for (const folder of newFolders) {
+    signal?.throwIfAborted();
     // Circuit breaker: skip remaining new folders after too many failures
     if (consecutiveFailures >= CIRCUIT_BREAKER_MAX_FAILURES) {
       console.warn(
@@ -962,6 +962,7 @@ export async function imapDeltaSync(accountId: string, daysBack = 365): Promise<
     }
 
     for (const folder of existingFolders) {
+      signal?.throwIfAborted();
       const folderMapping = mapFolderToLabel(folder);
       const savedState = syncStateMap.get(folder.raw_path)!;
       const deltaResult = deltaResultMap.get(folder.raw_path);

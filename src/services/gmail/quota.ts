@@ -1,23 +1,20 @@
+import { TryAgainError } from "../net/request";
+
 /**
  * Gmail's per-user quota is 6000 units a minute (`totalQueryCostPerMinutePerUser`), shared by every
  * request of the account. Each request spends its cost here as it is sent; only background work (the
- * first sync's backfill) waits for room, under a lower budget, so what the user does and the delta
+ * first sync and its backfill) waits for room, under a lower budget, so what the user does and the delta
  * sync always find quota left and never queue behind it.
  */
 
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 32_000;
 
-/** Gmail kept refusing a request for the account's quota: nothing is wrong with the account, it is tried again later. */
 /** Gmail has no such thread or message: it was deleted there (Spam and Trash empty themselves after 30 days). */
 export class GmailNotFoundError extends Error {}
 
-export class GmailRateLimitError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "GmailRateLimitError";
-  }
-}
+/** Gmail kept refusing a request for the account's quota. */
+export class GmailRateLimitError extends TryAgainError {}
 
 const RATE_LIMIT_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"]);
 
@@ -54,8 +51,9 @@ const BACKGROUND_BUDGET = 4000;
 
 /** Gmail's quota units per method (https://developers.google.com/gmail/api/reference/quota). */
 export function costOf(method: string, path: string): number {
-  const segments = path
-    .split("?")[0]!
+  const [route, query = ""] = path.split("?");
+  const headersOnly = /\bformat=(metadata|minimal)\b/.test(query);
+  const segments = route!
     .split("/users/me")
     .pop()!
     .split("/")
@@ -71,20 +69,22 @@ export function costOf(method: string, path: string): number {
       return verb === "GET" ? 1 : 5;
     case "threads":
       if (!id) return 10; // list
-      if (sub === "modify" || sub === "trash" || sub === "untrash") return 10;
-      return verb === "DELETE" ? 20 : 10; // get
+      if (sub === "modify" || sub === "untrash") return 10;
+      if (sub === "trash" || verb === "DELETE") return 20;
+      return headersOnly ? 40 : 120; // get
     case "messages":
       if (id === "send") return 100;
       if (!id) return 5; // list
-      if (sub === "attachments") return 5;
-      if (sub === "modify" || sub === "trash" || sub === "untrash") return 5;
-      return verb === "DELETE" ? 10 : 5; // get
+      if (sub === "attachments" || sub === "trash") return 20;
+      if (sub === "modify" || sub === "untrash") return 5;
+      if (verb === "DELETE") return 10;
+      return headersOnly ? 20 : 60; // get
     case "drafts":
       if (id === "send") return 100;
       if (!id) return verb === "POST" ? 10 : 5; // create, list
       if (verb === "PUT") return 15;
       if (verb === "DELETE") return 10;
-      return 5;
+      return headersOnly ? 20 : 60; // get
     default:
       return 5;
   }

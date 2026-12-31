@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { OAuthProviderConfig } from "./providers";
+import { request } from "../net/request";
 import { OAUTH_CALLBACK_PORT, codeChallenge, randomToken, receiveOAuthRedirect } from "./pkce";
 
 export interface TokenResponse {
@@ -137,7 +138,7 @@ async function fetchUserInfo(
     throw new Error(`Provider ${provider.id} has no user info endpoint`);
   }
 
-  const response = await fetch(provider.userInfoUrl, {
+  const response = await request(fetch, provider.userInfoUrl, {
     headers: { Authorization: `Bearer ${tokens.access_token}` },
   });
 

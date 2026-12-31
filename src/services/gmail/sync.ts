@@ -1,13 +1,14 @@
 import { GmailClient } from "./client";
-import { GmailNotFoundError, GmailRateLimitError } from "./quota";
+import { GmailNotFoundError } from "./quota";
+import { NetworkError, TryAgainError } from "../net/request";
 import { parseGmailMessage, type ParsedMessage } from "./messageParser";
 import { upsertLabel } from "../db/labels";
 import { addLocalLabel, upsertThread, setThreadLabels } from "../db/threads";
 import { setMessageBody, upsertMessage } from "../db/messages";
 import { upsertAttachment } from "../db/attachments";
-import { getAccount, updateAccountSyncState } from "../db/accounts";
+import { updateAccountSyncState } from "../db/accounts";
 import { deleteSetting, getSetting, setSetting } from "../db/settings";
-import { getThreadById, deleteThread } from "../db/threads";
+import { getThreadById, deleteThread, threadIdsWithLabel } from "../db/threads";
 import { getBlockedAddresses } from "../db/blockedSenders";
 import { normalizeEmail } from "@/utils/emailUtils";
 import { getPendingOpsForResource } from "../db/pendingOperations";
@@ -167,10 +168,10 @@ const backfillKey = (accountId: string) => `gmail_backfill_after:${accountId}`;
 const backfills = new Map<string, Promise<void>>();
 
 /**
- * Initial sync: the inbox, the starred and the snoozed threads first, whatever their age, then the
- * account counts as synced (its history id stored) and the rest of the last `daysBack` days comes in
- * the background (`continueBackfill`). The history id is the profile's, read before anything else,
- * so the delta sync picks up whatever changes while the threads are fetched.
+ * Initial sync: the inbox, the starred and the snoozed threads first, whatever their age, then the account counts as
+ * synced (its history id stored) and the rest comes in the background (`continueBackfill`). Paced by the quota from the
+ * start: Gmail reads some 50 whole conversations a minute, and what it refuses still counts. The history id is the
+ * profile's, read before anything else, so the delta sync picks up whatever changes while the threads are fetched.
  */
 export async function initialSync(
   client: GmailClient,
@@ -198,34 +199,27 @@ export async function initialSync(
   // Without the inbox an old thread still in it never shows, and the inbox reads "All clear." when it is not.
   await listInto({ labelIds: ["INBOX"] });
   await listInto({ labelIds: ["STARRED"] });
-  // Sent is not in the inbox, and search only sees what is stored.
-  await listInto({ labelIds: ["SENT"] });
-  // Spam is a quiet list (g then p); without this pass /spam stays empty after a fresh install.
-  await listInto({ labelIds: ["SPAM"] });
-  // Trash too (g then t), so a deletion can be reviewed. Gmail empties it after 30 days.
-  await listInto({ labelIds: ["TRASH"] });
   const { SNOOZE_LABEL_NAME } = await import("@/services/snooze/snoozeManager");
   const snoozeLabel = labels.find((l) => l.name === SNOOZE_LABEL_NAME);
   if (snoozeLabel) await listInto({ labelIds: [snoozeLabel.id] });
   let progress = 0;
   let failed = 0;
-  // The first pass at full speed (it is small); what Gmail still refused for the quota is read again, paced.
-  const rateLimited = await inRounds(threadIds, async (id, background) => {
-    if (!background) onProgress?.({ phase: "messages", current: ++progress, total: threadIds.length });
+  const left = await inRounds(threadIds, async (id, again) => {
+    if (!again) onProgress?.({ phase: "messages", current: ++progress, total: threadIds.length });
     try {
-      const thread = await client.getThread(id, "full", { background });
+      const thread = await client.getThread(id, "full", { background: true });
       if (!thread.messages || thread.messages.length === 0) return;
       await processAndStoreThread(thread, accountId, thread.messages.map(parseGmailMessage), client);
     } catch (err) {
-      if (err instanceof GmailRateLimitError) throw err;
+      if (err instanceof TryAgainError) throw err;
       failed++;
       console.error(`Failed to sync thread ${id}:`, err);
     }
   }, INITIAL_CONCURRENCY);
 
   // A thread of the inbox left out would never show: the sync is not complete, and is tried again.
-  if (rateLimited.length > 0) {
-    throw new GmailRateLimitError(`Gmail's quota left ${rateLimited.length} conversations unread`);
+  if (left.length > 0) {
+    throw new TryAgainError(`${left.length} conversations could not be read yet`);
   }
 
   // Nothing could be fetched: not a completed sync (it is tried again, and the account shows the error).
@@ -236,6 +230,7 @@ export async function initialSync(
   const afterDate = new Date();
   afterDate.setDate(afterDate.getDate() - daysBack);
   await setSetting(backfillKey(accountId), `${afterDate.getFullYear()}/${afterDate.getMonth() + 1}/${afterDate.getDate()}`);
+  for (const { key } of BACKFILL_LISTS) await deleteSetting(key(accountId));
   await updateAccountSyncState(accountId, historyId);
 
   // A full sync after a lost database brings the voa-labelled threads back without their time:
@@ -243,84 +238,17 @@ export async function initialSync(
   const { recoverOrphanSnoozes } = await import("@/services/snooze/snoozeManager");
   await recoverOrphanSnoozes().catch((err) => console.error("Remind me: recovery failed:", err));
 
-  // Initial already listed these; skip the one-shot catch-up on the next delta.
-  await setSetting(spamCatchupKey(accountId), "1");
-  await setSetting(trashCatchupKey(accountId), "1");
-  await setSetting(sentCatchupKey(accountId), "1");
-
   onProgress?.({ phase: "done", current: threadIds.length, total: threadIds.length });
 
   void continueBackfill(client, accountId);
 }
 
-export const spamCatchupKey = (accountId: string) => `spam_listed_v1:${accountId}`;
-const trashCatchupKey = (accountId: string) => `trash_listed_v1:${accountId}`;
-export const sentCatchupKey = (accountId: string) => `sent_listed_v1:${accountId}`;
-
-/**
- * One-shot for accounts that synced before Spam (or Trash) was a list: list the label and store any thread
- * still missing locally. Retries on the next sync if Gmail's quota cuts it short.
- */
-export async function catchUpSpam(client: GmailClient, accountId: string, label: "SPAM" | "TRASH" = "SPAM"): Promise<void> {
-  const key = label === "SPAM" ? spamCatchupKey(accountId) : trashCatchupKey(accountId);
-  if ((await getSetting(key)) === "1") return;
-  const ids = await listThreadIds(client, { labelIds: [label] }, { background: true });
-  const rateLimited = await inRounds(
-    ids,
-    async (id, background) => {
-      if ((await getThreadById(accountId, id)) !== undefined) return;
-      if ((await getPendingOpsForResource(accountId, id)).length > 0) return;
-      try {
-        const thread = await client.getThread(id, "full", { background });
-        if (!thread.messages || thread.messages.length === 0) return;
-        await processAndStoreThread(
-          thread,
-          accountId,
-          thread.messages.map(parseGmailMessage),
-          client,
-        );
-      } catch (err) {
-        if (err instanceof GmailRateLimitError) throw err;
-        console.error(`Failed to catch up ${label} thread ${id}:`, err);
-      }
-    },
-    BACKFILL_CONCURRENCY,
-  );
-  if (rateLimited.length > 0) return;
-  await setSetting(key, "1");
-}
-
-/**
- * One-shot for accounts that synced before Sent was listed: store sent threads still missing
- * locally, so a search can find mail that left the inbox. Retries if the quota cuts it short.
- */
-export async function catchUpSent(client: GmailClient, accountId: string): Promise<void> {
-  if ((await getSetting(sentCatchupKey(accountId))) === "1") return;
-  const ids = await listThreadIds(client, { labelIds: ["SENT"] }, { background: true });
-  const rateLimited = await inRounds(
-    ids,
-    async (id, background) => {
-      if ((await getThreadById(accountId, id)) !== undefined) return;
-      if ((await getPendingOpsForResource(accountId, id)).length > 0) return;
-      try {
-        const thread = await client.getThread(id, "full", { background });
-        if (!thread.messages || thread.messages.length === 0) return;
-        await processAndStoreThread(
-          thread,
-          accountId,
-          thread.messages.map(parseGmailMessage),
-          client,
-        );
-      } catch (err) {
-        if (err instanceof GmailRateLimitError) throw err;
-        console.error(`Failed to catch up sent thread ${id}:`, err);
-      }
-    },
-    BACKFILL_CONCURRENCY,
-  );
-  if (rateLimited.length > 0) return;
-  await setSetting(sentCatchupKey(accountId), "1");
-}
+/** Lists the inbox does not show, read by the backfill once each (the setting says it was). */
+const BACKFILL_LISTS = [
+  { label: "SENT", key: (accountId: string) => `sent_listed_v1:${accountId}` },
+  { label: "TRASH", key: (accountId: string) => `trash_listed_v1:${accountId}` },
+  { label: "SPAM", key: (accountId: string) => `spam_listed_v1:${accountId}` },
+];
 
 /**
  * Search includes archived mail. Gmail answers the query (one page) and any conversation not stored yet is
@@ -345,7 +273,7 @@ export async function storeQueryThreads(client: GmailClient, accountId: string, 
         if (!thread.messages || thread.messages.length === 0 || signal?.aborted) return;
         await processAndStoreThread(thread, accountId, thread.messages.map(parseGmailMessage), undefined, true);
       } catch (err) {
-        if (err instanceof GmailRateLimitError) throw err;
+        if (err instanceof TryAgainError) throw err;
         console.error(`Failed to store search thread ${id}:`, err);
       }
     },
@@ -375,9 +303,9 @@ export async function fetchGmailBodies(client: GmailClient, accountId: string, t
 }
 
 /**
- * Reads the rest of a first sync's days, if any is left (a restart in the middle resumes it), without
- * holding the sync: it only adds threads not stored yet, so a delta sync running beside it, which
- * stores what changed, always wins. Resolves when the account's backfill is over.
+ * Reads what a first sync left (Sent, Trash, Spam, then the rest of its days), if any is left (a restart in the middle
+ * resumes it), without holding the sync: it only adds what is missing, so a delta sync running beside it, which stores
+ * what changed, always wins. Resolves when the account's backfill is over.
  */
 export function continueBackfill(client: GmailClient, accountId: string): Promise<void> {
   const running = backfills.get(accountId);
@@ -390,19 +318,28 @@ export function continueBackfill(client: GmailClient, accountId: string): Promis
 }
 
 async function backfill(client: GmailClient, accountId: string): Promise<void> {
+  for (const { label, key } of BACKFILL_LISTS) {
+    if ((await getSetting(key(accountId))) === "1") continue;
+    // Missing is not under the label here: one trashed elsewhere while voa was away may still sit in the local inbox.
+    const here = new Set(await threadIdsWithLabel(accountId, label));
+    if (await readMissing(client, accountId, { labelIds: [label] }, async (id) => here.has(id))) await setSetting(key(accountId), "1");
+  }
   const after = await getSetting(backfillKey(accountId));
   if (!after) return;
-  const threadIds = await listThreadIds(client, { q: `after:${after}` }, { background: true });
-  // Stored already (the first part of the sync, a delta sync, an earlier run), or the user is acting on it.
-  const skip = async (id: string) =>
-    (await getThreadById(accountId, id)) !== undefined || (await getPendingOpsForResource(accountId, id)).length > 0;
-  let removed = false;
-  const rateLimited = await inRounds(threadIds, async (id) => {
-    if (removed) return;
-    if (!(await getAccount(accountId))) {
-      removed = true;
-      return;
-    }
+  const stored = async (id: string) => (await getThreadById(accountId, id)) !== undefined;
+  if (await readMissing(client, accountId, { q: `after:${after}` }, stored)) await deleteSetting(backfillKey(accountId));
+}
+
+/** Stores the conversations of a Gmail list that are not `here`. False when some were kept out, for the next sync's resume. */
+async function readMissing(
+  client: GmailClient,
+  accountId: string,
+  list: { q?: string; labelIds?: string[] },
+  here: (id: string) => Promise<boolean>,
+): Promise<boolean> {
+  // Here already (the first part of the sync, a delta sync, an earlier run), or the user is acting on it.
+  const skip = async (id: string) => (await here(id)) || (await getPendingOpsForResource(accountId, id)).length > 0;
+  const left = await inRounds(await listThreadIds(client, list, { background: true }), async (id) => {
     if (await skip(id)) return;
     try {
       const thread = await client.getThread(id, "full", { background: true });
@@ -410,28 +347,24 @@ async function backfill(client: GmailClient, accountId: string): Promise<void> {
       if (await skip(id)) return;
       await processAndStoreThread(thread, accountId, thread.messages.map(parseGmailMessage), client);
     } catch (err) {
-      if (err instanceof GmailRateLimitError) throw err;
+      if (err instanceof TryAgainError) throw err;
       console.error(`Failed to backfill thread ${id}:`, err);
     }
   }, BACKFILL_CONCURRENCY);
-  if (removed) return;
-  // What the quota kept out is read at the next sync's resume, which skips what is stored.
-  if (rateLimited.length > 0) {
-    console.warn(`Backfill for ${accountId}: ${rateLimited.length} conversations left for the next sync (Gmail's quota)`);
-    return;
-  }
-  await deleteSetting(backfillKey(accountId));
+  if (left.length > 0) console.warn(`Backfill for ${accountId}: ${left.length} conversations left for the next sync`);
+  return left.length === 0;
 }
 
 /** The first sync and the delta sync read with this many requests at once; the backfill, paced by the quota, with this many. */
 const INITIAL_CONCURRENCY = 10;
 const BACKFILL_CONCURRENCY = 3;
-const RATE_LIMIT_ROUNDS = 3;
+const ROUNDS = 3;
 
 /**
- * Runs `task` over `ids`, then again, paced (`background`), over those it threw a `GmailRateLimitError`
- * for, up to `RATE_LIMIT_ROUNDS` passes. Resolves with the ids the quota still kept out; any other
- * error is the task's to handle.
+ * Runs `task` over `ids`, then again, paced (`background`), over those it threw a `TryAgainError` for (the quota, a
+ * request that got no answer), up to `ROUNDS` passes. Resolves with the ids still kept out; any other error is the
+ * task's to handle. When the network fails for twice as many in a row as run at once it is gone, not one request
+ * unlucky (the ones a sleeping Mac cut short, then the ones sent since): the pass ends there with the `NetworkError`.
  */
 async function inRounds(
   ids: string[],
@@ -439,21 +372,25 @@ async function inRounds(
   concurrency: number,
 ): Promise<string[]> {
   let remaining = ids;
-  for (let round = 0; round < RATE_LIMIT_ROUNDS && remaining.length > 0; round++) {
+  for (let round = 0; round < ROUNDS && remaining.length > 0; round++) {
     const background = round > 0;
-    const refused: string[] = [];
+    const workers = background ? BACKFILL_CONCURRENCY : concurrency;
+    const keptOut: string[] = [];
+    let unanswered = 0;
     await parallelLimit(
       remaining.map((id) => async () => {
         try {
           await task(id, background);
+          unanswered = 0;
         } catch (err) {
-          if (!(err instanceof GmailRateLimitError)) throw err;
-          refused.push(id);
+          if (!(err instanceof TryAgainError)) throw err;
+          if (err instanceof NetworkError && ++unanswered >= 2 * workers) throw err;
+          keptOut.push(id);
         }
       }),
-      background ? BACKFILL_CONCURRENCY : concurrency,
+      workers,
     );
-    remaining = refused;
+    remaining = keptOut;
   }
   return remaining;
 }
@@ -473,29 +410,23 @@ async function listThreadIds(
   return ids;
 }
 
-/**
- * Delta sync: fetch only changes since last sync using history API.
- */
-/**
- * Process a batch of promises with limited concurrency.
- */
-async function parallelLimit<T>(
-  tasks: (() => Promise<T>)[],
-  limit: number,
-): Promise<T[]> {
-  const results: T[] = [];
+/** Runs the tasks `limit` at a time. The first to fail stops the rest, and it is over only when nothing is still running. */
+async function parallelLimit(tasks: (() => Promise<void>)[], limit: number): Promise<void> {
   let index = 0;
 
   async function next(): Promise<void> {
     while (index < tasks.length) {
-      const i = index++;
-      results[i] = await tasks[i]!();
+      try {
+        await tasks[index++]!();
+      } catch (err) {
+        index = tasks.length;
+        throw err;
+      }
     }
   }
 
   const workers = Array.from({ length: Math.min(limit, tasks.length) }, () => next());
-  await Promise.all(workers);
-  return results;
+  for (const worker of await Promise.allSettled(workers)) if (worker.status === "rejected") throw worker.reason;
 }
 
 /**
@@ -550,10 +481,10 @@ export async function deltaSync(
       return false;
     }
 
-    // Re-fetch affected threads in parallel; what Gmail's quota refused is read again, paced, and if it still
-    // is the history id stays where it was, so the next sync reads those changes again instead of losing them.
+    // Re-fetch affected threads in parallel; what the quota or the network kept out is read again, paced, and if
+    // it still is the history id stays where it was, so the next sync reads those changes again instead of losing them.
     const threadIds = [...affectedThreadIds];
-    const rateLimited = await inRounds(threadIds, async (threadId, background) => {
+    const left = await inRounds(threadIds, async (threadId, background) => {
       try {
         // Skip metadata overwrite for threads with pending local changes
         const pendingOps = await getPendingOpsForResource(accountId, threadId);
@@ -569,21 +500,21 @@ export async function deltaSync(
         const parsedMessages = thread.messages.map(parseGmailMessage);
         await processAndStoreThread(thread, accountId, parsedMessages, client);
       } catch (err) {
-        if (err instanceof GmailRateLimitError) throw err;
+        if (err instanceof TryAgainError) throw err;
         // Deleted at Gmail (Spam and Trash empty themselves after 30 days): gone here too.
         if (err instanceof GmailNotFoundError) return deleteThread(accountId, threadId);
         console.error(`Failed to re-sync thread ${threadId}:`, err);
       }
     }, INITIAL_CONCURRENCY);
 
-    if (rateLimited.length > 0) {
-      throw new GmailRateLimitError(`Gmail's quota left ${rateLimited.length} changed conversations unread`);
+    if (left.length > 0) {
+      throw new TryAgainError(`${left.length} changed conversations could not be read yet`);
     }
 
     await updateAccountSyncState(accountId, latestHistoryId);
     return true;
   } catch (err) {
-    if (err instanceof GmailRateLimitError) throw err;
+    if (err instanceof TryAgainError) throw err;
     // historyId might be too old: need full re-sync
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes("404") || message.includes("historyId")) {

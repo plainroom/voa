@@ -1,4 +1,5 @@
 import { revoked, SignedOutError } from "../oauth/signedOut";
+import { request } from "../net/request";
 import { OAUTH_CALLBACK_PORT, codeChallenge, randomToken, receiveOAuthRedirect } from "../oauth/pkce";
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -94,7 +95,7 @@ async function exchangeCodeForTokens(
   };
   if (clientSecret) params.client_secret = clientSecret;
 
-  const response = await fetch(GOOGLE_TOKEN_URL, {
+  const response = await request(fetch, GOOGLE_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(params),
@@ -123,7 +124,7 @@ export async function refreshAccessToken(
   };
   if (clientSecret) params.client_secret = clientSecret;
 
-  const response = await fetch(GOOGLE_TOKEN_URL, {
+  const response = await request(fetch, GOOGLE_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(params),
@@ -139,7 +140,8 @@ export async function refreshAccessToken(
 }
 
 async function fetchUserInfo(accessToken: string): Promise<UserInfo> {
-  const response = await fetch(
+  const response = await request(
+    fetch,
     "https://www.googleapis.com/oauth2/v2/userinfo",
     {
       headers: { Authorization: `Bearer ${accessToken}` },

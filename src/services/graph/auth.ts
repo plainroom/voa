@@ -57,8 +57,8 @@ export async function connectGraphAccount(clientId: string): Promise<void> {
     throw new Error(`${profile.email} is already connected. Remove it before adding it as Outlook.`);
   }
   if (existing) {
-    removeGraphClient(existing.id);
     await updateAccountAllTokens(existing.id, tokens.access_token, refreshToken, expiresAt);
+    removeGraphClient(existing.id);
     return;
   }
   await insertGraphAccount({

@@ -8,8 +8,6 @@ vi.mock("./sync", () => ({
   initialSync: vi.fn(),
   deltaSync: vi.fn(),
   continueBackfill: vi.fn(async () => {}),
-  catchUpSpam: vi.fn(async () => {}),
-  catchUpSent: vi.fn(async () => {}),
 }));
 vi.mock("../db/accounts", () => ({
   getAccount: vi.fn(),
@@ -60,9 +58,12 @@ import {
   setSyncWindowVisible,
   SYNC_INTERVAL_HIDDEN_MS,
   SYNC_INTERVAL_VISIBLE_MS,
-  triggerSync,
+  stopSync,
+  syncAll,
   onSyncStatus,
 } from "./syncManager";
+import { NetworkError } from "../net/request";
+import { useAccountStore } from "@/stores/accountStore";
 import { getAccount } from "../db/accounts";
 import { getGmailClient } from "./tokenManager";
 import { initialSync, deltaSync, continueBackfill } from "./sync";
@@ -76,6 +77,10 @@ const mockInitialSync = vi.mocked(initialSync);
 const mockDeltaSync = vi.mocked(deltaSync);
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const connect = (...ids: string[]) =>
+  useAccountStore.getState().setAccounts(ids.map((id) => ({ id, email: `${id}@gmail.com`, displayName: id, avatarUrl: null, isActive: true })));
+const silent = () => new Promise<never>(() => {});
 
 function makeGmailAccount(id: string, historyId: string | null = null) {
   return {
@@ -108,13 +113,14 @@ describe("syncManager", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     stopBackgroundSync();
+    connect();
     mockGetGmailClient.mockResolvedValue(
       {} as ReturnType<typeof getGmailClient> extends Promise<infer T>
         ? T
         : never,
     );
-    mockInitialSync.mockResolvedValue();
-    mockDeltaSync.mockResolvedValue();
+    mockInitialSync.mockReset().mockResolvedValue();
+    mockDeltaSync.mockReset().mockResolvedValue(false);
   });
 
   afterEach(() => {
@@ -180,39 +186,45 @@ describe("syncManager", () => {
       expect(statuses).toEqual(["done"]);
     });
 
-    it("queues a second account while sync is in progress", async () => {
-      const a1 = makeGmailAccount("a1", "100");
-      const a2 = makeGmailAccount("a2", "200");
+    it("an account whose provider never answers holds no other, a new one included", async () => {
+      mockGetAccount.mockImplementation(async (id: string) => makeGmailAccount(id, "100"));
+      mockDeltaSync.mockImplementation((_client, id) => (id === "silent" ? silent() : Promise.resolve(true)));
 
-      mockGetAccount.mockImplementation(async (id: string) => {
-        if (id === "a1") return a1;
-        if (id === "a2") return a2;
-        return null;
-      });
+      connect("silent", "a2");
+      void syncAll();
+      await vi.waitFor(() => expect(mockDeltaSync).toHaveBeenCalledTimes(2));
+      connect("silent", "a2", "new");
+      void syncAll();
+      await vi.waitFor(() => expect(mockDeltaSync.mock.calls.map((c) => c[1])).toEqual(["silent", "a2", "a2", "new"]));
+      stopSync("silent");
+    });
 
-      // Make first sync slow
-      const barrier = new Promise<void>((r) => {
-        // Resolve after 50ms
-        setTimeout(r, 50);
-      });
-      let firstCall = true;
-      mockDeltaSync.mockImplementation(() => {
-        if (firstCall) {
-          firstCall = false;
-          return barrier;
-        }
-        return Promise.resolve();
-      });
+    it("joins the sync the account already has running", async () => {
+      mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
+      await Promise.all([syncAccount("a1"), syncAccount("a1")]);
+      expect(mockDeltaSync).toHaveBeenCalledTimes(1);
+    });
 
-      const first = syncAccount("a1");
-      // a2 will be queued since a1 is in progress
-      const second = syncAccount("a2");
+    it("a stopped sync reports nothing more, and the next one does not wait for it", async () => {
+      mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
+      let fail!: (err: Error) => void;
+      mockDeltaSync.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)));
+      const statuses: string[] = [];
+      const off = onSyncStatus((_id, status) => void statuses.push(status));
 
-      await first;
-      await second;
+      const old = syncAccount("a1");
+      await vi.waitFor(() => expect(mockDeltaSync).toHaveBeenCalledTimes(1));
+      stopSync("a1");
+      const next = syncAccount("a1");
+      fail(new Error("Account not found"));
+      await old;
+      // The old one ending does not take the new one's place.
+      expect(syncAccount("a1")).toBe(next);
+      await next;
+      off();
 
-      // Both accounts synced (a1 directly, a2 via queue drain)
       expect(mockDeltaSync).toHaveBeenCalledTimes(2);
+      expect(statuses).toEqual([]);
     });
   });
 
@@ -220,7 +232,8 @@ describe("syncManager", () => {
     it("triggers an immediate sync by default", async () => {
       mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
 
-      startBackgroundSync(["a1"]);
+      connect("a1");
+      startBackgroundSync();
 
       // Wait for async sync chain to complete
       await wait(50);
@@ -228,24 +241,15 @@ describe("syncManager", () => {
       expect(mockDeltaSync).toHaveBeenCalledTimes(1);
     });
 
-    it("skips immediate sync when skipImmediateSync is true", async () => {
-      mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
-
-      startBackgroundSync(["a1"], true);
-
-      // Wait. Nothing should have fired (the next check is seconds away).
-      await wait(50);
-
-      expect(mockDeltaSync).not.toHaveBeenCalled();
-      expect(mockGetAccount).not.toHaveBeenCalled();
-    });
-
     it("asks every few seconds while the window is visible, and once a minute when it is hidden", async () => {
       vi.useFakeTimers();
       try {
         mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
         mockDeltaSync.mockResolvedValue(false);
-        startBackgroundSync(["a1"], true);
+        connect("a1");
+        startBackgroundSync();
+        await vi.advanceTimersByTimeAsync(0);
+        mockDeltaSync.mockClear();
 
         await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_VISIBLE_MS - 1);
         expect(mockDeltaSync).not.toHaveBeenCalled();
@@ -269,76 +273,24 @@ describe("syncManager", () => {
     });
   });
 
-  describe("new account sync priority", () => {
-    it("new account syncs immediately when background sync skips immediate run", async () => {
-      const existingAccount = makeGmailAccount("existing", "100");
-      const newAccount = makeGmailAccount("new-acc");
+  it("an account cut short by the network is tried again at the next interval, without a restart", async () => {
+    vi.useFakeTimers();
+    try {
+      connect("a1");
+      mockGetAccount.mockResolvedValue(makeGmailAccount("a1", "100"));
+      mockDeltaSync.mockRejectedValueOnce(new NetworkError("Timed out")).mockResolvedValue(true);
+      const statuses: string[] = [];
+      const off = onSyncStatus((_id, status) => void statuses.push(status));
 
-      mockGetAccount.mockImplementation(async (id: string) => {
-        if (id === "existing") return existingAccount;
-        if (id === "new-acc") return newAccount;
-        return null;
-      });
-
-      // Simulate the fix: sync new account first, then start background with skipImmediate
-      const syncPromise = syncAccount("new-acc");
-      startBackgroundSync(["existing", "new-acc"], true);
-
-      await syncPromise;
-
-      // The new account got an initial sync immediately
-      expect(mockInitialSync).toHaveBeenCalledTimes(1);
-      // No delta sync ran (background timer hasn't fired)
-      expect(mockDeltaSync).not.toHaveBeenCalled();
-    });
-
-    it("without the fix, new account sync would be blocked by existing account sync", async () => {
-      const existingAccount = makeGmailAccount("existing", "100");
-      const newAccount = makeGmailAccount("new-acc");
-
-      // Track the order of sync calls
-      const syncOrder: string[] = [];
-
-      mockGetAccount.mockImplementation(async (id: string) => {
-        if (id === "existing") return existingAccount;
-        if (id === "new-acc") return newAccount;
-        return null;
-      });
-
-      mockDeltaSync.mockImplementation(async () => {
-        syncOrder.push("delta-existing");
-      });
-      mockInitialSync.mockImplementation(async () => {
-        syncOrder.push("initial-new");
-      });
-
-      // Old behavior: startBackgroundSync first (with immediate sync), then syncAccount
-      // This would queue new-acc behind existing account's delta sync
-      startBackgroundSync(["existing", "new-acc"]);
-
-      // Wait for both to complete
-      await wait(50);
-
-      // existing account's delta sync ran BEFORE new account's initial sync
-      expect(syncOrder).toEqual(["delta-existing", "initial-new"]);
-    });
-  });
-
-  describe("triggerSync", () => {
-    it("syncs all provided accounts", async () => {
-      const a1 = makeGmailAccount("a1", "100");
-      const a2 = makeGmailAccount("a2", "200");
-
-      mockGetAccount.mockImplementation(async (id: string) => {
-        if (id === "a1") return a1;
-        if (id === "a2") return a2;
-        return null;
-      });
-
-      await triggerSync(["a1", "a2"]);
+      startBackgroundSync();
+      await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_VISIBLE_MS);
+      off();
 
       expect(mockDeltaSync).toHaveBeenCalledTimes(2);
-    });
+      expect(statuses).not.toContain("error");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe("error coercion", () => {

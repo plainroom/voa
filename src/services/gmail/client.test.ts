@@ -97,7 +97,7 @@ describe("GmailClient.request", () => {
   });
 
   it("should throw after max 429 retries exceeded", async () => {
-    const mockFetch = vi.fn().mockResolvedValue(
+    const mockFetch = vi.fn(async () =>
       createMockFetchResponse({ status: 429, text: "Rate Limit Exceeded", headers: { "Retry-After": "0" } }),
     );
     vi.stubGlobal("fetch", mockFetch);
@@ -169,6 +169,27 @@ describe("GmailClient.request", () => {
   });
 });
 
+it("a client closed while its sign-in refreshed keeps the new sign-in's tokens and asks nothing more", async () => {
+  const { refreshAccessToken } = await import("./auth");
+  const { getDb } = await import("../db/connection");
+  const execute = vi.fn();
+  vi.mocked(getDb).mockResolvedValue({ execute } as never);
+  let answer!: (tokens: unknown) => void;
+  vi.mocked(refreshAccessToken).mockImplementationOnce(() => new Promise((resolve) => (answer = resolve as never)));
+  const mockFetch = vi.fn();
+  vi.stubGlobal("fetch", mockFetch);
+  const client = new GmailClient("acc-2", "client-id", { accessToken: "old", refreshToken: "r", expiresAt: 0 });
+
+  const pending = client.request("/profile");
+  client.close();
+  answer({ access_token: "late", expires_in: 3600 });
+
+  await expect(pending).rejects.toThrow("disconnected");
+  expect(execute).not.toHaveBeenCalled();
+  expect(mockFetch).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
 const rateLimit403 = JSON.stringify({
   error: {
     code: 403,
@@ -220,7 +241,7 @@ describe("GmailClient.request on Gmail's quota", () => {
 
   it("throws GmailRateLimitError after the last attempt", async () => {
     vi.useFakeTimers();
-    const mockFetch = vi.fn().mockResolvedValue(createMockFetchResponse({ status: 403, text: rateLimit403 }));
+    const mockFetch = vi.fn(async () => createMockFetchResponse({ status: 403, text: rateLimit403 }));
     vi.stubGlobal("fetch", mockFetch);
 
     const result = make("q-3").request("/threads/t1").catch((e: unknown) => e);

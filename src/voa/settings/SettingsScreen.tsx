@@ -22,6 +22,7 @@ import {
   setSecureSetting,
   setSetting,
 } from "@/services/db/settings";
+import { stopSync } from "@/services/gmail/syncManager";
 import { removeClient } from "@/services/gmail/tokenManager";
 import { removeGraphClient } from "@/services/graph/tokenManager";
 import { useAccountStore } from "@/stores/accountStore";
@@ -218,10 +219,11 @@ export function SettingsScreen() {
   const remove = async (id: string) => {
     setConfirming(null);
     try {
-      removeClient(id);
-      removeGraphClient(id);
       await deleteAccount(id);
       removeFromStore(id);
+      stopSync(id);
+      removeClient(id);
+      removeGraphClient(id);
       window.dispatchEvent(new Event("voa-sync-done"));
       show("Account removed");
     } catch (err) {

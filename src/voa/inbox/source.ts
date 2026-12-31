@@ -208,7 +208,8 @@ export const realSource: InboxSource = {
     else await reauthorizeAccount(accountId, account.email);
     setSignedOut(accountId, false);
     // Loaded here: syncManager reaches the router, which the screens' tests do not want.
-    const { syncAccount } = await import("@/services/gmail/syncManager");
+    const { stopSync, syncAccount } = await import("@/services/gmail/syncManager");
+    stopSync(accountId);
     void syncAccount(accountId);
   },
   messages: (k) => getMessagesForThread(k.accountId, k.threadId),

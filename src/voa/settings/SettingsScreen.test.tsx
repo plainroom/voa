@@ -17,6 +17,10 @@ vi.mock("@/services/db/blockedSenders", () => ({
   listBlockedSenders: vi.fn(async () => []),
 }));
 
+vi.mock("@/services/gmail/syncManager", () => ({ stopSync: vi.fn() }));
+
+import { stopSync } from "@/services/gmail/syncManager";
+import { removeClient } from "@/services/gmail/tokenManager";
 import { deleteAccount } from "@/services/db/accounts";
 import { setSecureSetting, setSetting } from "@/services/db/settings";
 import { useAccountStore } from "@/stores/accountStore";
@@ -74,6 +78,9 @@ describe("SettingsScreen", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Remove" })[0]!);
     await waitFor(() => expect(deleteAccount).toHaveBeenCalledWith("b"));
     expect(useAccountStore.getState().accounts.map((a) => a.id)).toEqual(["a", "c"]);
+    // Its sync and its session end with it.
+    expect(stopSync).toHaveBeenCalledWith("b");
+    expect(removeClient).toHaveBeenCalledWith("b");
   });
 
   it("saves the Google client and goes back on Esc", async () => {

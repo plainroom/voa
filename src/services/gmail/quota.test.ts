@@ -30,9 +30,11 @@ describe("retryDelayMs", () => {
 
 describe("costOf", () => {
   it("prices the calls the sync makes", () => {
-    expect(costOf("GET", "/threads/abc?format=full")).toBe(10);
+    expect(costOf("GET", "/threads/abc?format=full")).toBe(120);
     expect(costOf("GET", "/threads?maxResults=100")).toBe(10);
-    expect(costOf("GET", "/messages/abc?format=full")).toBe(5);
+    expect(costOf("GET", "/threads/abc?format=metadata")).toBe(40);
+    expect(costOf("GET", "/messages/abc?format=full")).toBe(60);
+    expect(costOf("GET", "/messages/abc/attachments/x")).toBe(20);
     expect(costOf("GET", "/history?startHistoryId=1")).toBe(2);
     expect(costOf("GET", "/labels")).toBe(1);
     expect(costOf("POST", "/messages/send")).toBe(100);
@@ -57,7 +59,7 @@ describe("QuotaBudget", () => {
     const clock = fakeClock();
     const budget = new QuotaBudget(4000, clock);
     const sent: number[] = [];
-    // Three workers asking for threads.get (10 units) as fast as they can for a simulated five minutes.
+    // Three workers asking for a list (10 units) as fast as they can for a simulated five minutes.
     const worker = async () => {
       while (clock.now() < 5 * QUOTA_WINDOW_MS) {
         await budget.reserve(10);

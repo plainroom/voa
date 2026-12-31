@@ -1,7 +1,10 @@
-use async_imap::{types::Flag, Authenticator, Client, Session};
+use async_imap::{types::{Fetch, Flag}, Authenticator, Client, Session};
 use base64::Engine;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use mail_parser::{MessageParser, MimeHeaders};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -15,9 +18,10 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAP_CMD_TIMEOUT: Duration = Duration::from_secs(30);
-const IMAP_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const IMAP_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const OVERALL_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a connected server may stay silent in the middle of anything.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 /// Configure TCP keepalive and nodelay on a connected socket.
 fn configure_tcp_socket(stream: &TcpStream) {
@@ -64,63 +68,78 @@ impl Authenticator for XOAuth2 {
 
 // ---------- Stream wrapper ----------
 
-/// Wrapper to unify TLS / plain streams so Session can be generic.
-pub(crate) enum ImapStream {
+enum Socket {
     Tls(TlsStream<TcpStream>),
     Plain(TcpStream),
 }
 
-impl tokio::io::AsyncRead for ImapStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            ImapStream::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            ImapStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+/// The connection to an IMAP server, TLS or plain, so Session can be generic. A read or a write that makes no progress
+/// for `SILENCE_TIMEOUT` fails: a connection that died while the Mac slept never answers and never fails by itself.
+pub(crate) struct ImapStream {
+    socket: Socket,
+    silence: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl ImapStream {
+    fn new(socket: Socket) -> Self {
+        Self { socket, silence: Box::pin(tokio::time::sleep(SILENCE_TIMEOUT)) }
+    }
+
+    fn unless_silent<T>(&mut self, cx: &mut Context<'_>, progress: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        if progress.is_ready() {
+            self.silence.as_mut().reset(tokio::time::Instant::now() + SILENCE_TIMEOUT);
+            return progress;
         }
+        std::task::ready!(self.silence.as_mut().poll(cx));
+        Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out: the server went silent")))
+    }
+}
+
+impl tokio::io::AsyncRead for ImapStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let progress = match &mut this.socket {
+            Socket::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Socket::Plain(s) => Pin::new(s).poll_read(cx, buf),
+        };
+        this.unless_silent(cx, progress)
     }
 }
 
 impl tokio::io::AsyncWrite for ImapStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            ImapStream::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            ImapStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-        }
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let progress = match &mut this.socket {
+            Socket::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Socket::Plain(s) => Pin::new(s).poll_write(cx, buf),
+        };
+        this.unless_silent(cx, progress)
     }
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            ImapStream::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
-            ImapStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
-        }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let progress = match &mut this.socket {
+            Socket::Tls(s) => Pin::new(s).poll_flush(cx),
+            Socket::Plain(s) => Pin::new(s).poll_flush(cx),
+        };
+        this.unless_silent(cx, progress)
     }
 
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            ImapStream::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            ImapStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-        }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let progress = match &mut this.socket {
+            Socket::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Socket::Plain(s) => Pin::new(s).poll_shutdown(cx),
+        };
+        this.unless_silent(cx, progress)
     }
 }
 
 impl std::fmt::Debug for ImapStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ImapStream::Tls(_) => write!(f, "ImapStream::Tls"),
-            ImapStream::Plain(_) => write!(f, "ImapStream::Plain"),
+        match self.socket {
+            Socket::Tls(_) => write!(f, "ImapStream::Tls"),
+            Socket::Plain(_) => write!(f, "ImapStream::Plain"),
         }
     }
 }
@@ -227,6 +246,17 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<ImapFolder>, 
     Ok(folders)
 }
 
+/// Everything a UID FETCH answers, however long it takes to arrive: `ImapStream` ends it if the server goes silent.
+/// Stops at the first error, which async-imap would give again forever, so a connection cut short is never an answer.
+async fn uid_fetch(session: &mut ImapSession, uids: &str, items: &str) -> async_imap::error::Result<Vec<Fetch>> {
+    session.uid_fetch(uids, items).await?.try_collect().await
+}
+
+/// An answer async-imap has no parser for, as opposed to a connection that ended.
+fn unreadable(error: &async_imap::error::Error) -> bool {
+    matches!(error, async_imap::error::Error::Io(e) if e.kind() == std::io::ErrorKind::Other)
+}
+
 /// Fetch messages from a folder by UID range (e.g. "1:100" or "500:*").
 pub async fn fetch_messages(
     session: &mut ImapSession,
@@ -255,27 +285,15 @@ pub async fn fetch_messages(
 
     // Try UID FETCH first; if the stream is empty, fall back to sequence-number FETCH.
     // Some IMAP servers return empty streams for UID FETCH despite valid UIDs.
-    let fetches = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
-        let stream = session
-            .uid_fetch(uid_range, "UID FLAGS INTERNALDATE BODY.PEEK[]")
-            .await
-            .map_err(|e| format!("UID FETCH {folder} uids={uid_range} failed: {e}"))?;
-        Ok::<_, String>(stream.collect::<Vec<_>>().await)
-    })
-    .await
-    .map_err(|_| format!("UID FETCH {folder} timed out after {}s: check your server settings or network connection", IMAP_FETCH_TIMEOUT.as_secs()))?;
-
-    let raw_fetches: Vec<_> = fetches?;
-    let mut fetch_ok = 0u32;
-    let mut fetch_err = 0u32;
-    let mut fetches = Vec::new();
-    for r in raw_fetches {
-        match r {
-            Ok(f) => { fetch_ok += 1; fetches.push(f); }
-            Err(e) => { fetch_err += 1; log::warn!("IMAP fetch stream error in {folder}: {e}"); }
+    let fetches = match uid_fetch(session, uid_range, "UID FLAGS INTERNALDATE BODY.PEEK[]").await {
+        Ok(fetches) => fetches,
+        Err(e) if unreadable(&e) => {
+            log::warn!("IMAP {folder}: async-imap could not read the answer ({e}). Falling back to raw TCP fetch...");
+            return Err(format!("ASYNC_IMAP_EMPTY:{folder}"));
         }
-    }
-    log::info!("IMAP FETCH {folder}: {fetch_ok} ok, {fetch_err} errors from uid_fetch");
+        Err(e) => return Err(format!("UID FETCH {folder} failed, connection cut short: {e}")),
+    };
+    log::info!("IMAP FETCH {folder}: {} from uid_fetch", fetches.len());
 
     // If async-imap returned nothing but messages exist, fallback to raw TCP fetch
     if fetches.is_empty() && mailbox.exists > 0 {
@@ -334,19 +352,9 @@ pub async fn fetch_message_body(
         .map_err(|e| format!("SELECT {folder} failed: {e}"))?;
 
     let uid_str = uid.to_string();
-    let fetches: Vec<_> = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
-        let stream = session
-            .uid_fetch(&uid_str, "UID FLAGS BODY.PEEK[]")
-            .await
-            .map_err(|e| format!("UID FETCH failed: {e}"))?;
-        Ok::<_, String>(stream.collect::<Vec<_>>().await)
-    })
-    .await
-    .map_err(|_| format!("UID FETCH for UID {uid} timed out after {}s: check your server settings or network connection", IMAP_FETCH_TIMEOUT.as_secs()))?
-    ?
-    .into_iter()
-    .filter_map(|r| r.ok())
-    .collect();
+    let fetches = uid_fetch(session, &uid_str, "UID FLAGS BODY.PEEK[]")
+        .await
+        .map_err(|e| format!("UID FETCH failed: {e}"))?;
 
     let fetch = fetches
         .first()
@@ -512,9 +520,9 @@ pub async fn append_message(
     flags: Option<&str>,
     raw_message: &[u8],
 ) -> Result<(), String> {
-    tokio::time::timeout(IMAP_FETCH_TIMEOUT, session.append(folder, flags, None, raw_message))
+    session
+        .append(folder, flags, None, raw_message)
         .await
-        .map_err(|_| format!("APPEND timed out after {}s: check your server settings or network connection", IMAP_FETCH_TIMEOUT.as_secs()))?
         .map_err(|e| format!("APPEND failed: {e}"))
 }
 
@@ -558,19 +566,9 @@ pub async fn fetch_attachment(
         .map_err(|e| format!("SELECT {folder} failed: {e}"))?;
 
     let uid_str = uid.to_string();
-    let fetches: Vec<_> = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
-        let stream = session
-            .uid_fetch(&uid_str, "BODY.PEEK[]")
-            .await
-            .map_err(|e| format!("UID FETCH attachment failed: {e}"))?;
-        Ok::<_, String>(stream.collect::<Vec<_>>().await)
-    })
-    .await
-    .map_err(|_| format!("UID FETCH attachment timed out after {}s: check your server settings or network connection", IMAP_FETCH_TIMEOUT.as_secs()))?
-    ?
-    .into_iter()
-    .filter_map(|r| r.ok())
-    .collect();
+    let fetches = uid_fetch(session, &uid_str, "BODY.PEEK[]")
+        .await
+        .map_err(|e| format!("UID FETCH attachment failed: {e}"))?;
 
     let fetch = fetches
         .first()
@@ -631,19 +629,9 @@ pub async fn fetch_raw_message(
         .map_err(|e| format!("SELECT {folder} failed: {e}"))?;
 
     let uid_str = uid.to_string();
-    let fetches: Vec<_> = tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
-        let stream = session
-            .uid_fetch(&uid_str, "BODY.PEEK[]")
-            .await
-            .map_err(|e| format!("UID FETCH failed: {e}"))?;
-        Ok::<_, String>(stream.collect::<Vec<_>>().await)
-    })
-    .await
-    .map_err(|_| format!("UID FETCH raw message timed out after {}s: check your server settings or network connection", IMAP_FETCH_TIMEOUT.as_secs()))?
-    ?
-    .into_iter()
-    .filter_map(|r| r.ok())
-    .collect();
+    let fetches = uid_fetch(session, &uid_str, "BODY.PEEK[]")
+        .await
+        .map_err(|e| format!("UID FETCH failed: {e}"))?;
 
     let fetch = fetches
         .first()
@@ -947,7 +935,7 @@ async fn raw_connect_starttls(config: &ImapConfig) -> Result<ImapStream, String>
             TLS_HANDSHAKE_TIMEOUT.as_secs()
         ))?
         .map_err(|e| format!("TLS: {e}"))?;
-    Ok(ImapStream::Tls(tls))
+    Ok(ImapStream::new(Socket::Tls(tls)))
 }
 
 /// Send a command and read all response lines until the tagged response (e.g. "a1 OK ...").
@@ -1222,7 +1210,7 @@ async fn connect_stream(config: &ImapConfig) -> Result<ImapStream, String> {
                     config.host, TLS_HANDSHAKE_TIMEOUT.as_secs()
                 ))?
                 .map_err(|e| format!("TLS handshake with {} failed: {e}", config.host))?;
-            Ok(ImapStream::Tls(tls))
+            Ok(ImapStream::new(Socket::Tls(tls)))
         }
         "none" => {
             let tcp = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -1233,7 +1221,7 @@ async fn connect_stream(config: &ImapConfig) -> Result<ImapStream, String> {
                 ))?
                 .map_err(|e| format!("TCP connect to {}:{} failed: {e}", config.host, config.port))?;
             configure_tcp_socket(&tcp);
-            Ok(ImapStream::Plain(tcp))
+            Ok(ImapStream::new(Socket::Plain(tcp)))
         }
         other => Err(format!(
             "Unknown security mode: {other}. Use \"tls\", \"starttls\", or \"none\"."
@@ -1301,7 +1289,7 @@ async fn connect_starttls(config: &ImapConfig) -> Result<ImapSession, String> {
         .map_err(|e| format!("TLS upgrade after STARTTLS failed: {e}"))?;
 
     // Create a new IMAP client on the TLS stream and authenticate
-    let client = Client::new(ImapStream::Tls(tls));
+    let client = Client::new(ImapStream::new(Socket::Tls(tls)));
     tokio::time::timeout(AUTH_TIMEOUT, authenticate(client, config))
         .await
         .map_err(|_| format!(
@@ -1630,5 +1618,44 @@ fn format_address_list(addr: Option<&mail_parser::Address>) -> Option<String> {
         None
     } else {
         Some(parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_gone_silent_ends_the_read() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let _held = listener.accept().await.unwrap();
+        let mut line = String::new();
+        let err = BufReader::new(ImapStream::new(Socket::Plain(tcp))).read_line(&mut line).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_cut_short_is_an_error_not_a_shorter_answer() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (server, _) = listener.accept().await.unwrap();
+            let mut server = BufReader::new(server);
+            server.get_mut().write_all(b"* OK ready\r\n").await.unwrap();
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let tag = line.split(' ').next().unwrap();
+            server.get_mut().write_all(format!("{tag} OK in\r\n").as_bytes()).await.unwrap();
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            server.get_mut().write_all(b"* 1 FETCH (UID 1 BODY[] {2}\r\nhi)\r\n* 2 FETCH (UID 2 BODY[] {9}\r\nh").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut client = Client::new(ImapStream::new(Socket::Plain(TcpStream::connect(addr).await.unwrap())));
+        client.read_response().await.unwrap().unwrap();
+        let mut session = client.login("a", "b").await.map_err(|(e, _)| e).unwrap();
+        let err = uid_fetch(&mut session, "1,2", "BODY.PEEK[]").await.err().expect("the second message never arrived");
+        assert!(err.to_string().contains("timed out") && !unreadable(&err), "{err}");
     }
 }

@@ -7,7 +7,13 @@ use lettre::{
     AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
 };
 
+use std::time::Duration;
+
 use super::types::{SmtpConfig, SmtpSendResult};
+
+/// How long a send, or a test, may take in all: lettre's own timeout covers only the connection.
+const SEND_TIMEOUT: Duration = Duration::from_secs(300);
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Decode a base64url-encoded string (Gmail format) to raw bytes.
 fn decode_base64url(input: &str) -> Result<Vec<u8>, String> {
@@ -155,9 +161,9 @@ pub async fn send_raw_email(
     let envelope = extract_envelope(&raw_bytes)?;
     let transport = build_transport(config)?;
 
-    transport
-        .send_raw(&envelope, &raw_bytes)
+    tokio::time::timeout(SEND_TIMEOUT, transport.send_raw(&envelope, &raw_bytes))
         .await
+        .map_err(|_| "SMTP send timed out".to_string())?
         .map(|_response| SmtpSendResult {
             success: true,
             message: "Email sent successfully".to_string(),
@@ -169,9 +175,9 @@ pub async fn send_raw_email(
 pub async fn test_connection(config: &SmtpConfig) -> Result<SmtpSendResult, String> {
     let transport = build_transport(config)?;
 
-    transport
-        .test_connection()
+    tokio::time::timeout(TEST_TIMEOUT, transport.test_connection())
         .await
+        .map_err(|_| "SMTP test timed out".to_string())?
         .map(|success| SmtpSendResult {
             success,
             message: if success {

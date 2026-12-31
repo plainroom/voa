@@ -1,48 +1,29 @@
 import { GmailClient } from "./client";
+import { clientCache } from "../clientCache";
 import { startOAuthFlow } from "./auth";
-import { getAllAccounts, getAccount, updateAccountAllTokens } from "../db/accounts";
+import { getAccount, updateAccountAllTokens } from "../db/accounts";
 import { getSetting, getSecureSetting } from "../db/settings";
 import { getCurrentUnixTimestamp } from "@/utils/timestamp";
 import { normalizeEmail } from "@/utils/emailUtils";
 
-// In-memory cache of active GmailClient instances per account
-const clients = new Map<string, GmailClient>();
-
-/**
- * Get or create a GmailClient for the given account.
- */
-export async function getGmailClient(
-  accountId: string,
-): Promise<GmailClient> {
-  const existing = clients.get(accountId);
-  if (existing) return existing;
-
-  const clientId = await getClientId();
-  const clientSecret = await getClientSecret();
-  const accounts = await getAllAccounts();
-  const account = accounts.find((a) => a.id === accountId);
-
+const clients = clientCache(async (accountId) => {
+  const account = await getAccount(accountId);
   if (!account) throw new Error(`Account ${accountId} not found`);
   if (!account.access_token || !account.refresh_token) {
     throw new Error(`Account ${accountId} has no tokens`);
   }
-
-  const client = new GmailClient(accountId, clientId, {
+  return new GmailClient(accountId, await getClientId(), {
     accessToken: account.access_token,
     refreshToken: account.refresh_token,
     expiresAt: account.token_expires_at ?? 0,
-  }, clientSecret);
+  }, await getClientSecret());
+});
 
-  clients.set(accountId, client);
-  return client;
-}
+/** The account's Gmail session, from the tokens stored at sign-in. */
+export const getGmailClient = clients.get;
 
-/**
- * Remove a client from cache (e.g., on account removal or re-auth).
- */
-export function removeClient(accountId: string): void {
-  clients.delete(accountId);
-}
+/** Ends the account's session (it was removed, or signed in again). */
+export const removeClient = clients.remove;
 
 /**
  * Get the Google OAuth client ID from settings.
@@ -61,28 +42,6 @@ export async function getClientId(): Promise<string> {
 export async function getClientSecret(): Promise<string | undefined> {
   const clientSecret = await getSecureSetting("google_client_secret");
   return clientSecret ?? undefined;
-}
-
-/**
- * Initialize clients for all active accounts on app startup.
- */
-export async function initializeClients(): Promise<void> {
-  const accounts = await getAllAccounts();
-  const clientId = await getSetting("google_client_id");
-  if (!clientId) return;
-  const clientSecret = (await getSecureSetting("google_client_secret")) ?? undefined;
-
-  for (const account of accounts) {
-    if (account.provider !== "gmail_api") continue;
-    if (account.is_active && account.access_token && account.refresh_token) {
-      const client = new GmailClient(account.id, clientId, {
-        accessToken: account.access_token,
-        refreshToken: account.refresh_token,
-        expiresAt: account.token_expires_at ?? 0,
-      }, clientSecret);
-      clients.set(account.id, client);
-    }
-  }
 }
 
 /**
@@ -115,13 +74,5 @@ export async function reauthorizeAccount(
 
   const expiresAt = getCurrentUnixTimestamp() + tokens.expires_in;
   await updateAccountAllTokens(accountId, tokens.access_token, tokens.refresh_token, expiresAt);
-
-  // Evict stale client and create a fresh one
-  clients.delete(accountId);
-  const client = new GmailClient(accountId, clientId, {
-    accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
-    expiresAt,
-  }, clientSecret);
-  clients.set(accountId, client);
+  removeClient(accountId);
 }

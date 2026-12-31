@@ -17,7 +17,11 @@ vi.mock("@/services/db/settings", () => ({
 const startOAuthFlow = vi.fn();
 vi.mock("@/services/gmail/auth", () => ({ startOAuthFlow: (...a: unknown[]) => startOAuthFlow(...a) }));
 const syncAccount = vi.fn(async () => {});
-vi.mock("@/services/gmail/syncManager", () => ({ syncAccount: (...a: unknown[]) => syncAccount(...a) }));
+const stopSync = vi.fn();
+vi.mock("@/services/gmail/syncManager", () => ({
+  stopSync: (...a: unknown[]) => stopSync(...a),
+  syncAccount: (...a: unknown[]) => syncAccount(...a),
+}));
 vi.mock("@/services/gmail/client", () => ({ GmailClient: class {} }));
 
 const reauthorizeGraphAccount = vi.fn(async () => {});
@@ -43,6 +47,8 @@ describe("reconnect", () => {
     await realSource.reconnect("a1");
     expect(updateAccountAllTokens).toHaveBeenCalledWith("a1", "new-access", "new-refresh", expect.any(Number));
     expect(insertAccount).not.toHaveBeenCalled();
+    // The sync still running has the old sign-in: the new one does not join it.
+    expect(stopSync.mock.invocationCallOrder[0]!).toBeLessThan(syncAccount.mock.invocationCallOrder[0]!);
     expect(syncAccount).toHaveBeenCalledWith("a1");
   });
 
